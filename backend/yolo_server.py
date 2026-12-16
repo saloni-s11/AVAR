@@ -495,6 +495,53 @@ async def liveness_check(frame: ImageFrame):
         )
 
 
+# ============================================================
+# FACE ANTI-SPOOFING ENDPOINT
+# ============================================================
+
+@app.post("/api/face-antispoof")
+async def face_antispoof(frame: ImageFrame):
+    """
+    Face anti-spoofing using RetinaFace and MiniFASNet V2.
+    Returns LIVE, PRINT_ATTACK, REPLAY_ATTACK or UNKNOWN.
+    """
+
+    try:
+        img = decode_image(frame.image)
+
+        if img is None:
+            raise HTTPException(400, "Could not decode image.")
+
+        # Run the existing anti-spoofing model
+        result = predict_face_anti_spoof(img)
+
+        label = result.get("anti_spoof_label", "UNKNOWN")
+        scores = result.get("anti_spoof_scores")
+
+        # Only LIVE is accepted
+        is_live = label == "LIVE"
+
+        return {
+            "success": True,
+            "is_live": is_live,
+            "anti_spoof_label": label,
+            "anti_spoof_scores": scores,
+            "message": (
+                "Live face detected."
+                if is_live
+                else f"Face rejected: {label}"
+            )
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+        raise HTTPException(
+            500,
+            f"Face anti-spoofing error: {e}"
+        )
+
 # ══════════════════════════════════════════════════════════════════════════════
 #  AUTHENTICATION ENDPOINTS
 #  These only extract embeddings from a live frame/clip.

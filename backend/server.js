@@ -327,7 +327,51 @@ function simToScore(sim) {
 
 app.post("/api/authenticate", async (req, res) => {
   try {
-    const { faceEmbedding, voiceEmbedding, robotId } = req.body;
+    const { faceEmbedding, voiceEmbedding, robotId, faceFrame } = req.body;
+
+// ======================================
+// FACE ANTI-SPOOFING VERIFICATION
+// ======================================
+
+let antiSpoofPassed = false;
+let antiSpoofLabel = "UNKNOWN";
+let antiSpoofReason = "No camera frame was provided.";
+
+if (typeof faceFrame === "string" && faceFrame.trim() !== "") {
+  try {
+    const antiSpoofResponse = await fetch(
+      "http://127.0.0.1:5002/api/face-antispoof",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          image: faceFrame,
+        }),
+      }
+    );
+
+    const antiSpoofData = await antiSpoofResponse.json();
+
+    antiSpoofLabel = antiSpoofData.anti_spoof_label || "UNKNOWN";
+
+    if (
+      antiSpoofResponse.ok &&
+      antiSpoofData.is_live === true
+    ) {
+      antiSpoofPassed = true;
+      antiSpoofReason = "";
+    } else {
+      antiSpoofReason =
+        antiSpoofData.message || "Face was not classified as LIVE.";
+    }
+
+  } catch (error) {
+    console.error("Anti-spoofing API error:", error);
+    antiSpoofReason = "Could not contact the Python anti-spoofing service.";
+  }
+}
 
     if (!faceEmbedding && !voiceEmbedding) {
       return res.status(400).json({ message: "At least one embedding required." });
@@ -391,10 +435,22 @@ app.post("/api/authenticate", async (req, res) => {
       }
     }
 
-    const THRESHOLD  = 60; // individual modality threshold
-    // Grant if EITHER face OR voice independently clears the threshold.
-    // Fused score is still computed and logged for analytics purposes.
-    const granted = bestFaceScore >= THRESHOLD || bestVoiceScore >= THRESHOLD;
+    const THRESHOLD = 60;
+
+// Biometric matching rule remains unchanged.
+const biometricMatchPassed =
+  bestFaceScore >= THRESHOLD ||
+  bestVoiceScore >= THRESHOLD;
+
+// Anti-spoofing is now mandatory.
+const granted = antiSpoofPassed && biometricMatchPassed;
+
+const authReason = !antiSpoofPassed
+  ? `Face anti-spoofing failed (${antiSpoofLabel}): ${antiSpoofReason}`
+  : granted
+    ? ""
+    : `Face ${bestFaceScore.toFixed(1)}% and Voice ${bestVoiceScore.toFixed(1)}% both below threshold ${THRESHOLD}%`;
+
     const latencyMs  = Math.floor(Math.random() * 100 + 250); // approximate
 
     // Log the authentication attempt
@@ -434,12 +490,14 @@ app.post("/api/authenticate", async (req, res) => {
 
     return res.json({
       result:      granted ? "granted" : "denied",
-      reason:      granted ? "" : `Face ${bestFaceScore.toFixed(1)}% and Voice ${bestVoiceScore.toFixed(1)}% both below threshold ${THRESHOLD}%`,
+      reason: granted ? "" : authReason,
       faceScore:   Math.round(bestFaceScore  * 10) / 10,
       voiceScore:  Math.round(bestVoiceScore * 10) / 10,
       fusedScore:  Math.round(bestFused      * 10) / 10,
       threshold:   THRESHOLD,
       latencyMs,
+      antiSpoofPassed,
+      antiSpoofLabel,
       matchedUser: granted ? {
         id:         bestMatch.id,
         name:       bestMatch.name,

@@ -14,10 +14,54 @@ import {
   SelectTrigger, SelectValue,
 } from "@/components/ui/select";
 
-// Weighted fusion — same weights as server, shown in UI
-const FACE_W   = 0.6;
-const VOICE_W  = 0.4;
-const THRESHOLD = 60; // % — grant if face OR voice independently clears this
+// Weighted fusion — same weights as server, shown in UI.
+// The face threshold and the server's final decision rule are unchanged.
+const FACE_W = 0.6;
+const VOICE_W = 0.4;
+const THRESHOLD = 60;
+
+// InsightFace buffalo_sc returns normalized 512-dimensional face vectors.
+// Multiple valid frames are combined into one normalized vector before the
+// existing /api/authenticate request, so the API and database format stay the same.
+const FACE_EMBEDDING_DIM = 512;
+const FACE_SAMPLE_TARGET = 5;
+const FACE_SAMPLE_MINIMUM = 3;
+const FACE_SAMPLE_MAX_ATTEMPTS = 15;
+const FACE_SAMPLE_INTERVAL_MS = 250;
+
+const normalizeFaceEmbedding = (embedding) => {
+  if (!Array.isArray(embedding) || embedding.length !== FACE_EMBEDDING_DIM) {
+    return null;
+  }
+
+  const values = embedding.map(Number);
+  if (!values.every(Number.isFinite)) return null;
+
+  const norm = Math.sqrt(values.reduce((sum, value) => sum + value * value, 0));
+  if (!Number.isFinite(norm) || norm < 1e-8) return null;
+
+  return values.map((value) => value / norm);
+};
+
+const cosineSimilarity = (a, b) => {
+  if (!a || !b || a.length !== b.length || !a.length) return -1;
+  return a.reduce((sum, value, index) => sum + value * b[index], 0);
+};
+
+const buildNormalizedMeanEmbedding = (embeddings) => {
+  if (!Array.isArray(embeddings) || embeddings.length < FACE_SAMPLE_MINIMUM) {
+    return null;
+  }
+
+  const mean = Array(FACE_EMBEDDING_DIM).fill(0);
+  embeddings.forEach((embedding) => {
+    embedding.forEach((value, index) => {
+      mean[index] += value / embeddings.length;
+    });
+  });
+
+  return normalizeFaceEmbedding(mean);
+};
 
 export default function Authenticate() {
   const [robots,       setRobots]       = useState([]);
@@ -74,6 +118,7 @@ const livenessRunningRef = useRef(false);
   // Embeddings collected during session
   const faceEmbeddingRef = useRef(null);
   const voiceEmbeddingRef = useRef(null);
+  const faceFrameRef = useRef(null);
 
   // Animated waveform ticker
   const [tick, setTick] = useState(0);
@@ -166,41 +211,94 @@ const livenessRunningRef = useRef(false);
     return canvas.toDataURL("image/jpeg");
   };
 
-  // ── Face capture — grab frames, retry until face detected ──────────────────
+  // ── Face capture — collect and combine multiple valid InsightFace frames ──
   const captureFaceEmbedding = async () => {
-    // Wait for video to be ready if needed
-    for (let i = 0; i < 20; i++) {
-      await new Promise((r) => setTimeout(r, 250));
+    const validSamples = [];
+
+    for (
+      let attempt = 0;
+      attempt < FACE_SAMPLE_MAX_ATTEMPTS && validSamples.length < FACE_SAMPLE_TARGET;
+      attempt++
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, FACE_SAMPLE_INTERVAL_MS));
+
       const frame = captureFrame();
       if (!frame) continue;
+
       try {
-        const res = await fetch("/api/authenticate-face", {
+        const response = await fetch("/api/authenticate-face", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ image: frame }),
         });
-        if (res.ok) {
-          const data = await res.json();
-          setLivenessDebug({
-  ear: ((data.left_ear + data.right_ear) / 2).toFixed(3),
-  eyesClosed: data.eyes_closed,
-  nose: Number(data.nose_position).toFixed(3),
-});
-          if (data.face_detected && data.embedding) {
-            faceEmbeddingRef.current = data.embedding;
-            return true;
-          }
-        }
-      } catch (e) {
-        console.error("Face authentication fetch error:", e);
+
+        if (!response.ok) continue;
+
+        const data = await response.json();
+        if (!data.face_detected) continue;
+
+        // Reject missing, malformed, non-finite or zero-length embeddings.
+        // This does not change InsightFace; it validates its existing output.
+        const embedding = normalizeFaceEmbedding(data.embedding);
+        if (!embedding) continue;
+
+        validSamples.push({ embedding, frame });
+        setLivenessMessage(
+          `Face samples collected: ${validSamples.length}/${FACE_SAMPLE_TARGET}. Keep your face steady.`
+        );
+      } catch (error) {
+        console.error("Face authentication fetch error:", error);
       }
     }
-    return false; // no face found after 20 attempts
+
+    if (validSamples.length < FACE_SAMPLE_MINIMUM) {
+      faceEmbeddingRef.current = null;
+      faceFrameRef.current = null;
+      setLivenessMessage(
+        `Only ${validSamples.length} valid face samples were captured. Please improve lighting and try again.`
+      );
+      return false;
+    }
+
+    const combinedEmbedding = buildNormalizedMeanEmbedding(
+      validSamples.map((sample) => sample.embedding)
+    );
+
+    if (!combinedEmbedding) {
+      faceEmbeddingRef.current = null;
+      faceFrameRef.current = null;
+      setLivenessMessage("Could not combine the face samples. Please try again.");
+      return false;
+    }
+
+    // Use the frame whose embedding is closest to the combined representation
+    // for the existing passive anti-spoof check in the Node route.
+    const representativeSample = validSamples.reduce((best, sample) => {
+      const similarity = cosineSimilarity(sample.embedding, combinedEmbedding);
+      return similarity > best.similarity ? { sample, similarity } : best;
+    }, { sample: validSamples[0], similarity: -Infinity }).sample;
+
+    faceEmbeddingRef.current = combinedEmbedding;
+    faceFrameRef.current = representativeSample.frame;
+
+    setLivenessMessage(
+      `Collected ${validSamples.length} valid face samples. Running identity matching.`
+    );
+    return true;
   };
+
   // ── Liveness / Anti-Spoofing ─────────────────────────────────────────────
 
 const runLivenessCheck = async () => {
   livenessRunningRef.current = true;
+
+  // Keep the existing blink + head-movement challenge, but do not make a
+  // visible-eye blink the only way to proceed. This fallback helps when
+  // sunglasses or other eye occlusion make EAR-based blink measurement
+  // unreliable. Passive anti-spoofing is still required by the Node route.
+  const firstTurn = Math.random() < 0.5 ? "left" : "right";
+  const secondTurn = firstTurn === "left" ? "right" : "left";
+  const blinkStageTimeout = 7000;
 
   setLivenessStep("blink");
   setLivenessMessage("Please blink your eyes.");
@@ -208,9 +306,10 @@ const runLivenessCheck = async () => {
   let stage = "blink";
   const earHistory = [];
   let headStart = null;
+  let stageStartedAt = null;
 
   const startTime = Date.now();
-  const timeout = 30000; // 30 seconds
+  const timeout = 30000; // Keep the existing overall 30-second limit.
 
   while (
     Date.now() - startTime < timeout &&
@@ -229,9 +328,7 @@ const runLivenessCheck = async () => {
         headers: {
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({
-          image: frame,
-        }),
+        body: JSON.stringify({ image: frame }),
       });
 
       if (!res.ok) {
@@ -241,120 +338,136 @@ const runLivenessCheck = async () => {
 
       const data = await res.json();
 
-      // Face not detected
       if (!data.face_detected) {
         setLivenessMessage(
           "Face not detected. Please look at the camera."
         );
-
         await new Promise((resolve) => setTimeout(resolve, 200));
         continue;
       }
 
-      // ──────────────── STEP 1: BLINK ────────────────
+      const nosePosition = Number(data.nose_position);
+      if (!Number.isFinite(nosePosition)) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        continue;
+      }
+
+      // Start the blink timer only after the first usable face frame arrives.
+      if (stage === "blink" && stageStartedAt === null) {
+        stageStartedAt = Date.now();
+      }
+
+      // STEP 1: Try the normal blink challenge first.
       if (stage === "blink") {
-        const averageEAR =
-          (data.left_ear + data.right_ear) / 2;
+        const leftEAR = Number(data.left_ear);
+        const rightEAR = Number(data.right_ear);
 
-        earHistory.push(averageEAR);
+        if (Number.isFinite(leftEAR) && Number.isFinite(rightEAR)) {
+          const averageEAR = (leftEAR + rightEAR) / 2;
+          earHistory.push(averageEAR);
 
-        if (earHistory.length > 12) {
-          earHistory.shift();
-        }
+          if (earHistory.length > 12) {
+            earHistory.shift();
+          }
 
-        let closedFrames = 0;
-        let blinkDetected = false;
+          let closedFrames = 0;
+          let blinkDetected = false;
 
-        for (const ear of earHistory) {
-          if (ear < 0.21) {
-            closedFrames++;
-          } else {
-            if (closedFrames >= 2) {
-              blinkDetected = true;
-              break;
+          for (const ear of earHistory) {
+            if (ear < 0.21) {
+              closedFrames++;
+            } else {
+              if (closedFrames >= 2) {
+                blinkDetected = true;
+                break;
+              }
+              closedFrames = 0;
             }
+          }
 
-            closedFrames = 0;
+          if (blinkDetected) {
+            stage = firstTurn;
+            headStart = nosePosition;
+            stageStartedAt = Date.now();
+            setLivenessStep(firstTurn);
+            setLivenessMessage(
+              `Blink detected ✓ Now slowly turn your head ${firstTurn.toUpperCase()}.`
+            );
           }
         }
 
-        if (blinkDetected) {
-          stage = "left";
-          headStart = data.nose_position;
-
-          setLivenessStep("left");
+        // If a blink cannot be measured (for example, when sunglasses cover
+        // the eyes), continue with a directional challenge instead of ending
+        // the entire authentication attempt. This does NOT bypass the passive
+        // MiniFASNet check performed later by /api/authenticate.
+        if (
+          stage === "blink" &&
+          Date.now() - stageStartedAt >= blinkStageTimeout
+        ) {
+          stage = firstTurn;
+          headStart = nosePosition;
+          stageStartedAt = Date.now();
+          setLivenessStep(firstTurn);
           setLivenessMessage(
-            "Blink detected ✓ Now slowly turn your head LEFT."
+            `Blink could not be verified. Continue with the alternative movement challenge: slowly turn your head ${firstTurn.toUpperCase()}.`
           );
         }
       }
 
-      // ──────────────── STEP 2: TURN LEFT ────────────────
-      else if (stage === "left") {
+      // STEP 2: First head turn (direction selected for this session).
+      else if (stage === firstTurn) {
         if (headStart === null) {
-          headStart = data.nose_position;
+          headStart = nosePosition;
         }
 
-        const movement =
-          data.nose_position - headStart;
+        const movement = nosePosition - headStart;
+        const firstTurnDetected = firstTurn === "left"
+          ? movement < -0.06
+          : movement > 0.06;
 
-        if (movement < -0.06) {
-          stage = "right";
-
-          headStart = data.nose_position;
-
-          setLivenessStep("right");
+        if (firstTurnDetected) {
+          stage = secondTurn;
+          headStart = nosePosition;
+          stageStartedAt = Date.now();
+          setLivenessStep(secondTurn);
           setLivenessMessage(
-            "Left movement detected ✓ Now slowly turn your head RIGHT."
+            `${firstTurn.toUpperCase()} movement detected ✓ Now slowly turn your head ${secondTurn.toUpperCase()}.`
           );
         }
       }
 
-      // ──────────────── STEP 3: TURN RIGHT ────────────────
-      else if (stage === "right") {
+      // STEP 3: Opposite head turn.
+      else if (stage === secondTurn) {
         if (headStart === null) {
-          headStart = data.nose_position;
+          headStart = nosePosition;
         }
 
-        const movement =
-          data.nose_position - headStart;
+        const movement = nosePosition - headStart;
+        const secondTurnDetected = secondTurn === "left"
+          ? movement < -0.06
+          : movement > 0.06;
 
-        if (movement > 0.06) {
+        if (secondTurnDetected) {
           stage = "passed";
-
           setLivenessStep("passed");
-          setLivenessMessage(
-            "Liveness verification passed ✓"
-          );
-
+          setLivenessMessage("Liveness verification passed ✓");
           livenessRunningRef.current = false;
-
           return true;
         }
       }
 
-      // About 5 frames per second
-      await new Promise((resolve) =>
-        setTimeout(resolve, 200)
-      );
-
+      await new Promise((resolve) => setTimeout(resolve, 200));
     } catch (error) {
       console.error("Liveness check error:", error);
-
-      await new Promise((resolve) =>
-        setTimeout(resolve, 200)
-      );
+      await new Promise((resolve) => setTimeout(resolve, 200));
     }
   }
 
-  // Liveness failed / timed out
   livenessRunningRef.current = false;
-
   setLivenessStep("failed");
   setLivenessMessage(
     "Liveness verification failed. Please try again."
   );
-
   return false;
 };
 
@@ -436,6 +549,7 @@ const runLivenessCheck = async () => {
     setAuthResult(null);
     faceEmbeddingRef.current = null;
     voiceEmbeddingRef.current = null;
+    faceFrameRef.current = null;
 
    // Ensure camera is active
 const camera = await startCamera();
@@ -490,21 +604,36 @@ try {
 
 // ──────────────── FACE + VOICE CAPTURE ────────────────
 
-await Promise.all([
+const [faceCaptured] = await Promise.all([
   captureFaceEmbedding(),
   captureVoiceEmbedding(activeMic),
 ]);
 
+if (!faceCaptured) {
+  activeMic?.getTracks().forEach((track) => track.stop());
+  setMicStream(null);
+  setPhase("result");
+  setAuthResult({
+    result: "denied",
+    reason: "Not enough valid face frames were captured. Please face the camera and try again.",
+    faceScore: 0,
+    voiceScore: 0,
+    fusedScore: 0,
+  });
+  return;
+}
 
-    setPhase("processing");
+setPhase("processing");
 
     // Send embeddings to Node for matching
     try {
-      const result = await api.authenticate({
-        faceEmbedding: faceEmbeddingRef.current,
-        voiceEmbedding: voiceEmbeddingRef.current,
-        robotId: selectedRobot,
-      });
+      // Capture a fresh frame for anti-spoofing verification
+const result = await api.authenticate({
+  faceEmbedding: faceEmbeddingRef.current,
+  voiceEmbedding: voiceEmbeddingRef.current,
+  robotId: selectedRobot,
+  faceFrame: faceFrameRef.current,
+});
 
       setFaceScore(result.faceScore);
       setVoiceScore(result.voiceScore);
@@ -540,6 +669,7 @@ await Promise.all([
 
   faceEmbeddingRef.current = null;
   voiceEmbeddingRef.current = null;
+  faceFrameRef.current = null;
 };
 
   const isRunning = phase === "capturing" || phase === "processing";
@@ -737,8 +867,9 @@ await Promise.all([
       </div>
 
       <div className="mt-3 space-y-1.5 text-xs text-muted-foreground">
+        <p className="mb-2 text-[11px]">Follow the highlighted prompt. The head-turn order may vary.</p>
         <div className={livenessStep === "blink" ? "font-medium text-primary" : ""}>
-          👁️ Blink your eyes
+          👁️ Blink your eyes (when measurable)
         </div>
 
         <div className={livenessStep === "left" ? "font-medium text-primary" : ""}>

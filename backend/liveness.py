@@ -7,6 +7,10 @@ import onnxruntime as ort
 import numpy as np
 
 
+# Debug image writing is disabled by default to avoid persisting biometric crops.
+DEBUG_ANTISPOOF = os.getenv("AVAR_DEBUG_ANTISPOOF", "0").strip().lower() in {"1", "true", "yes"}
+
+
 # ============================================================
 # Model paths
 # ============================================================
@@ -296,17 +300,38 @@ def predict_face_anti_spoof(frame):
 
     face = frame[y1:y2, x1:x2]
 
+    # First check whether a valid face crop exists
     if face.size == 0:
         return {
             "anti_spoof_label": "UNKNOWN",
             "anti_spoof_scores": None,
         }
 
-    # MiniFASNet input: BGR, 80x80, float32, [0, 1]
-    face = cv2.resize(face, (80, 80))
-    face = face.astype(np.float32) / 255.0
+    # Save a biometric crop only when explicitly enabled for local debugging.
+    if DEBUG_ANTISPOOF:
+        debug_path = os.path.join(BASE_DIR, "debug_antispoof_crop.jpg")
+        if cv2.imwrite(debug_path, face):
+            print("ANTI-SPOOF FACE CROP:", face.shape)
+            print("DEBUG IMAGE SAVED:", debug_path)
+
+    # MiniFASNet ONNX preprocessing
+    face = np.ascontiguousarray(face)
+
+    face = cv2.resize(
+        face,
+        (80, 80),
+        interpolation=cv2.INTER_LINEAR
+    )
+
+    # Keep original pixel range: 0 to 255
+    face = face.astype(np.float32)
+
+    # Convert HWC to NCHW
     face = np.transpose(face, (2, 0, 1))[None, ...]
 
+    face = np.ascontiguousarray(face)
+
+    # Run MiniFASNet once for this frame.
     input_name = anti_spoof_session.get_inputs()[0].name
     output = anti_spoof_session.run(
         None,
@@ -326,7 +351,7 @@ def predict_face_anti_spoof(frame):
     probabilities = exp_scores / np.sum(exp_scores)
 
     # These class names must match the model's verified label order.
-    labels = ["LIVE", "PRINT_ATTACK", "REPLAY_ATTACK"]
+    labels = ["SPOOF", "LIVE", "SPOOF"]
     predicted_class = int(np.argmax(probabilities))
 
     return {
