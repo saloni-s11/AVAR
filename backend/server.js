@@ -69,6 +69,8 @@ const logSchema = new mongoose.Schema({
   reason:    { type: String, default: "" },
   device:    { type: String, default: "" },
   timestamp: { type: String, required: true },
+  voiceSpoofStatus: { type: String, default: "real_live_speaker" },
+  spoofScore:       { type: Number, default: 0 },
 }, { timestamps: true });
 
 const alertSchema = new mongoose.Schema({
@@ -114,7 +116,13 @@ app.get("/api/users", async (req, res) => {
 
 app.post("/api/users", async (req, res) => {
   try {
-    const { name, email, role, department, faceSamples, voiceSamples, faceImages, faceEmbeddings, voiceAudios, voiceEmbeddings } = req.body;
+    const {
+      name, email, role, department,
+      faceSamples, voiceSamples,
+      faceImages, faceEmbeddings,
+      voiceAudios, voiceEmbeddings,
+      faceAntiSpoofFrame,
+    } = req.body;
 
     if (!name || !email || !role || !department)
       return res.status(400).json({ message: "Please fill in all profile fields." });
@@ -123,6 +131,91 @@ app.post("/api/users", async (req, res) => {
     const existing = await User.findOne({ email });
     if (existing)
       return res.status(409).json({ message: `A user with email "${email}" is already enrolled.` });
+
+    // ── Enrollment Face Anti-Spoofing Check ────────────────────────────────
+    const hasFaceSamples = Array.isArray(faceImages) && faceImages.length > 0;
+    const hasFaceFrame = typeof faceAntiSpoofFrame === "string" && faceAntiSpoofFrame.trim() !== "";
+    if (hasFaceSamples && !hasFaceFrame) {
+      return res.status(400).json({
+        message: "Enrollment rejected: raw face frame is required for anti-spoofing verification.",
+      });
+    }
+
+    if (hasFaceFrame) {
+      try {
+        const facePadRes = await fetch("http://127.0.0.1:5002/api/face-antispoof", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ image: faceAntiSpoofFrame }),
+        });
+        const facePadData = await facePadRes.json();
+        const label = facePadData.anti_spoof_label || "UNKNOWN";
+
+        if (!facePadRes.ok || facePadData.is_live !== true) {
+          if (label === "SPOOF") {
+            const alertCount = await Alert.countDocuments();
+            await Alert.create({
+              id: `ALT-${String(alertCount + 1).padStart(3, "0")}`,
+              severity: "critical",
+              type: "enrollment_face_spoof",
+              robotId: "ENROLLMENT",
+              message: `Enrollment Blocked: Face Presentation Attack (${label}) detected for "${email}".`,
+              timestamp: new Date().toLocaleString("en-GB"),
+            });
+          }
+          return res.status(403).json({
+            message: `Enrollment rejected — Face Anti-Spoofing failed (${label}): ${facePadData.message || "Face must be LIVE."}`,
+          });
+        }
+      } catch (err) {
+        console.error("Enrollment face anti-spoofing error:", err);
+        return res.status(503).json({
+          message: "Enrollment rejected: Python face anti-spoofing service is unavailable.",
+        });
+      }
+    }
+
+    // ── Enrollment Voice Anti-Spoofing (PAD) Check ─────────────────────────
+    const verifiedVoiceEmbeddings = Array.isArray(voiceEmbeddings) ? [...voiceEmbeddings] : [];
+    if (Array.isArray(voiceAudios) && voiceAudios.length > 0) {
+      for (let i = 0; i < voiceAudios.length; i++) {
+        try {
+          const voicePadRes = await fetch("http://127.0.0.1:5002/api/process-voice", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ audio: voiceAudios[i], check_duplicate: false }),
+          });
+          const voicePadData = await voicePadRes.json();
+
+          if (!voicePadRes.ok || !voicePadData.accepted || !voicePadData.antispoof?.is_live) {
+            const verdict = voicePadData.antispoof?.verdict || "spoof_or_invalid";
+            if (voicePadData.antispoof && !voicePadData.antispoof.is_live) {
+              const alertCount = await Alert.countDocuments();
+              await Alert.create({
+                id: `ALT-${String(alertCount + 1).padStart(3, "0")}`,
+                severity: "critical",
+                type: "enrollment_voice_spoof",
+                robotId: "ENROLLMENT",
+                message: `Enrollment Blocked: Voice Presentation Attack (${verdict.toUpperCase()}) detected on clip #${i + 1} for "${email}".`,
+                timestamp: new Date().toLocaleString("en-GB"),
+              });
+            }
+            return res.status(403).json({
+              message: `Enrollment rejected on voice sample #${i + 1}: ${voicePadData.reject_reason || "Voice anti-spoofing verification failed."}`,
+            });
+          }
+
+          if ((!verifiedVoiceEmbeddings[i] || verifiedVoiceEmbeddings[i].length === 0) && Array.isArray(voicePadData.embedding)) {
+            verifiedVoiceEmbeddings[i] = voicePadData.embedding;
+          }
+        } catch (err) {
+          console.error("Enrollment voice anti-spoofing error:", err);
+          return res.status(503).json({
+            message: "Enrollment rejected: Python voice anti-spoofing service is unavailable.",
+          });
+        }
+      }
+    }
 
     const count = await User.countDocuments();
     const id = `USR-${String(count + 1).padStart(3, "0")}`;
@@ -135,7 +228,7 @@ app.post("/api/users", async (req, res) => {
       faceImages:      faceImages      || [],
       faceEmbeddings:  faceEmbeddings  || [],
       voiceAudios:     voiceAudios     || [],
-      voiceEmbeddings: voiceEmbeddings || [],
+      voiceEmbeddings: verifiedVoiceEmbeddings,
     });
 
     await newUser.save();
@@ -327,51 +420,97 @@ function simToScore(sim) {
 
 app.post("/api/authenticate", async (req, res) => {
   try {
-    const { faceEmbedding, voiceEmbedding, robotId, faceFrame } = req.body;
+    const { faceEmbedding, voiceEmbedding, robotId, faceFrame, voiceAntispoof } = req.body;
 
-// ======================================
-// FACE ANTI-SPOOFING VERIFICATION
-// ======================================
+    // ── Voice Anti-Spoofing & Presentation Attack Detection ─────────────────
+    if (voiceAntispoof && !voiceAntispoof.is_live) {
+      const attackLabel = (voiceAntispoof.verdict || "spoof_attack").replace(/_/g, " ").toUpperCase();
+      const reasonMsg = `Voice Anti-Spoofing: ${attackLabel} detected. ${voiceAntispoof.explanation || "Biometric liveness failed."}`;
 
-let antiSpoofPassed = false;
-let antiSpoofLabel = "UNKNOWN";
-let antiSpoofReason = "No camera frame was provided.";
+      const alertCount = await Alert.countDocuments();
+      const alertId = `ALT-${String(alertCount + 1).padStart(3, "0")}`;
+      await Alert.create({
+        id: alertId,
+        severity: "critical",
+        type: "voice_spoof_attempt",
+        robotId: robotId || "RBT-000",
+        message: `Security Breach Attempt: Voice Presentation Attack (${attackLabel}) on ${robotId || "device"}. Authentication aborted.`,
+        timestamp: new Date().toLocaleString("en-GB"),
+      });
 
-if (typeof faceFrame === "string" && faceFrame.trim() !== "") {
-  try {
-    const antiSpoofResponse = await fetch(
-      "http://127.0.0.1:5002/api/face-antispoof",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          image: faceFrame,
-        }),
-      }
-    );
+      const logCount = await Log.countDocuments();
+      const logId = `LOG-${String(logCount + 1).padStart(4, "0")}`;
+      const timestamp = new Date().toLocaleTimeString("en-GB", {
+        hour: "2-digit", minute: "2-digit", second: "2-digit",
+      });
 
-    const antiSpoofData = await antiSpoofResponse.json();
+      await Log.create({
+        id: logId,
+        userId: "BLOCKED_ATTACKER",
+        userName: `Spoof Attempt (${attackLabel})`,
+        robotId: robotId || "RBT-000",
+        robotName: robotId ? (await Robot.findOne({ id: robotId }))?.name || robotId : "Unknown",
+        faceScore: 0,
+        voiceScore: 0,
+        fusedScore: 0,
+        result: "denied",
+        reason: reasonMsg,
+        device: "Live session (Voice Spoof Detected)",
+        timestamp,
+        voiceSpoofStatus: voiceAntispoof.verdict || "spoof_attack",
+        spoofScore: voiceAntispoof.spoof_score || 0.95,
+      });
 
-    antiSpoofLabel = antiSpoofData.anti_spoof_label || "UNKNOWN";
-
-    if (
-      antiSpoofResponse.ok &&
-      antiSpoofData.is_live === true
-    ) {
-      antiSpoofPassed = true;
-      antiSpoofReason = "";
-    } else {
-      antiSpoofReason =
-        antiSpoofData.message || "Face was not classified as LIVE.";
+      return res.json({
+        result: "denied",
+        reason: reasonMsg,
+        faceScore: 0,
+        voiceScore: 0,
+        fusedScore: 0,
+        threshold: 60,
+        latencyMs: 160,
+        antiSpoofPassed: false,
+        antiSpoofLabel: "SKIPPED",
+        matchedUser: null,
+        voiceAntispoof,
+      });
     }
 
-  } catch (error) {
-    console.error("Anti-spoofing API error:", error);
-    antiSpoofReason = "Could not contact the Python anti-spoofing service.";
-  }
-}
+    // ======================================
+    // FACE ANTI-SPOOFING VERIFICATION
+    // ======================================
+    const hasFaceFrame = typeof faceFrame === "string" && faceFrame.trim() !== "";
+    const faceAntiSpoofRequired = Boolean(faceEmbedding) || hasFaceFrame;
+    let antiSpoofPassed = false;
+    let antiSpoofLabel = "UNKNOWN";
+    let antiSpoofReason = "No camera frame was provided.";
+
+    if (hasFaceFrame) {
+      try {
+        const antiSpoofResponse = await fetch(
+          "http://127.0.0.1:5002/api/face-antispoof",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ image: faceFrame }),
+          }
+        );
+
+        const antiSpoofData = await antiSpoofResponse.json();
+        antiSpoofLabel = antiSpoofData.anti_spoof_label || "UNKNOWN";
+
+        if (antiSpoofResponse.ok && antiSpoofData.is_live === true) {
+          antiSpoofPassed = true;
+          antiSpoofReason = "";
+        } else {
+          antiSpoofReason =
+            antiSpoofData.message || "Face was not classified as LIVE.";
+        }
+      } catch (error) {
+        console.error("Anti-spoofing API error:", error);
+        antiSpoofReason = "Could not contact the Python anti-spoofing service.";
+      }
+    }
 
     if (!faceEmbedding && !voiceEmbedding) {
       return res.status(400).json({ message: "At least one embedding required." });
@@ -437,21 +576,37 @@ if (typeof faceFrame === "string" && faceFrame.trim() !== "") {
 
     const THRESHOLD = 60;
 
-// Biometric matching rule remains unchanged.
-const biometricMatchPassed =
-  bestFaceScore >= THRESHOLD ||
-  bestVoiceScore >= THRESHOLD;
+    // Face only counts if it BOTH passes biometric matching AND MiniFASNet LIVE check.
+    // If no face was provided (e.g. helmet / mask / voice-only), voice can still grant
+    // access independently, as long as MiniFASNet did not explicitly flag a SPOOF attack.
+    const isFaceSpoofAttack = antiSpoofLabel === "SPOOF";
+    const facePassed = bestFaceScore >= THRESHOLD && antiSpoofPassed;
+    const voicePassed = bestVoiceScore >= THRESHOLD;
 
-// Anti-spoofing is now mandatory.
-const granted = antiSpoofPassed && biometricMatchPassed;
+    const granted = !isFaceSpoofAttack && (facePassed || voicePassed);
 
-const authReason = !antiSpoofPassed
-  ? `Face anti-spoofing failed (${antiSpoofLabel}): ${antiSpoofReason}`
-  : granted
-    ? ""
-    : `Face ${bestFaceScore.toFixed(1)}% and Voice ${bestVoiceScore.toFixed(1)}% both below threshold ${THRESHOLD}%`;
+    const authReason = isFaceSpoofAttack
+      ? `Face anti-spoofing failed (${antiSpoofLabel}): ${antiSpoofReason}`
+      : granted
+        ? ""
+        : bestFaceScore >= THRESHOLD && !antiSpoofPassed
+          ? `Face matched (${bestFaceScore.toFixed(1)}%) but face liveness/anti-spoofing failed (${antiSpoofLabel}): ${antiSpoofReason}`
+          : `Face ${bestFaceScore.toFixed(1)}% and Voice ${bestVoiceScore.toFixed(1)}% both below threshold ${THRESHOLD}%`;
 
-    const latencyMs  = Math.floor(Math.random() * 100 + 250); // approximate
+    if (isFaceSpoofAttack) {
+      const alertCount = await Alert.countDocuments();
+      const alertId = `ALT-${String(alertCount + 1).padStart(3, "0")}`;
+      await Alert.create({
+        id: alertId,
+        severity: "critical",
+        type: "face_spoof_attempt",
+        robotId: robotId || "RBT-000",
+        message: `Security Breach Attempt: Face Presentation Attack (${antiSpoofLabel}) on ${robotId || "device"}. Authentication aborted.`,
+        timestamp: new Date().toLocaleString("en-GB"),
+      });
+    }
+
+    const latencyMs = Math.floor(Math.random() * 100 + 250);
 
     // Log the authentication attempt
     const logCount = await Log.countDocuments();
@@ -470,9 +625,11 @@ const authReason = !antiSpoofPassed
       voiceScore: bestVoiceScore / 100,
       fusedScore: bestFused      / 100,
       result:    granted ? "granted" : "denied",
-      reason:    granted ? "" : `Face ${bestFaceScore.toFixed(1)}% and Voice ${bestVoiceScore.toFixed(1)}% both below threshold ${THRESHOLD}%`,
+      reason:    authReason,
       device:    "Live session",
       timestamp,
+      voiceSpoofStatus: voiceAntispoof?.verdict || "real_live_speaker",
+      spoofScore:       voiceAntispoof?.spoof_score || 0,
     });
 
     // Update robot lastAuth + counter
@@ -490,7 +647,7 @@ const authReason = !antiSpoofPassed
 
     return res.json({
       result:      granted ? "granted" : "denied",
-      reason: granted ? "" : authReason,
+      reason:      authReason,
       faceScore:   Math.round(bestFaceScore  * 10) / 10,
       voiceScore:  Math.round(bestVoiceScore * 10) / 10,
       fusedScore:  Math.round(bestFused      * 10) / 10,
@@ -498,6 +655,7 @@ const authReason = !antiSpoofPassed
       latencyMs,
       antiSpoofPassed,
       antiSpoofLabel,
+      voiceAntispoof: voiceAntispoof || null,
       matchedUser: granted ? {
         id:         bestMatch.id,
         name:       bestMatch.name,

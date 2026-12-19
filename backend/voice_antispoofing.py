@@ -74,7 +74,8 @@ def extract_forensic_features(audio: np.ndarray, sr: int = 16000) -> dict:
 
     low_band_energy = float(np.sum(psd[freqs < 120]) / total_energy)
     mid_band_energy = float(np.sum(psd[(freqs >= 300) & (freqs <= 3400)]) / total_energy)
-    high_band_energy = float(np.sum(psd[freqs > 7500]) / total_energy)
+    high_band_energy = float(np.sum(psd[freqs > 6500]) / total_energy)
+    hf_band_energy = float(np.sum(psd[freqs >= 4000]) / total_energy)
 
     feats["low_energy_ratio"] = round(low_band_energy, 4)
     feats["mid_energy_ratio"] = round(mid_band_energy, 4)
@@ -82,7 +83,7 @@ def extract_forensic_features(audio: np.ndarray, sr: int = 16000) -> dict:
 
     # ── 3. High-Frequency Spectral Flatness (LA Synthetic Vocoder Artifacts) ──
     hf_idx = np.where(freqs >= 4000)[0]
-    if len(hf_idx) > 10 and high_band_energy > 0.005:
+    if len(hf_idx) > 10 and hf_band_energy > 0.02:
         hf_psd = psd[hf_idx] + 1e-12
         geom_mean = float(np.exp(np.mean(np.log(hf_psd))))
         arith_mean = float(np.mean(hf_psd))
@@ -154,13 +155,15 @@ def extract_forensic_features(audio: np.ndarray, sr: int = 16000) -> dict:
 def analyze_voice_liveness(
     audio: np.ndarray,
     sr: int = 16000,
+    check_duplicate: bool = True,
 ) -> dict:
     """
     Perform multi-class Voice Anti-Spoofing classification.
 
     Parameters:
-      audio : 1D float32 numpy array normalized to [-1.0, 1.0]
-      sr    : sample rate (16000 Hz)
+      audio           : 1D float32 numpy array normalized to [-1.0, 1.0]
+      sr              : sample rate (16000 Hz)
+      check_duplicate : whether to check/update the rolling duplicate-hash cache
 
     Returns:
       verdict       : 'real_live_speaker' | 'replay_attack' | 'synthetic_voice' | 'recorded_voice'
@@ -188,7 +191,7 @@ def analyze_voice_liveness(
     fingerprint = compute_audio_fingerprint(audio, sr)
 
     # Check for identical recorded sample replay
-    if fingerprint in _RECENT_AUDIO_FINGERPRINTS:
+    if check_duplicate and fingerprint in _RECENT_AUDIO_FINGERPRINTS:
         _RECENT_AUDIO_FINGERPRINTS.append(fingerprint)
         return {
             "verdict": "recorded_voice",
@@ -199,8 +202,9 @@ def analyze_voice_liveness(
             "metrics": feats,
             "explanation": "Identical perceptual acoustic hash detected across authentication attempts. Re-used recording blocked."
         }
-    
-    _RECENT_AUDIO_FINGERPRINTS.append(fingerprint)
+
+    if check_duplicate:
+        _RECENT_AUDIO_FINGERPRINTS.append(fingerprint)
 
     # Anomaly scores
     replay_score = 0.03
@@ -211,35 +215,36 @@ def analyze_voice_liveness(
     # 1. Physical Access (PA) Replay Attack checks
     double_reverb = feats.get("double_reverb_metric", 0)
     low_e = feats.get("low_energy_ratio", 0.01)
+    mid_e = feats.get("mid_energy_ratio", 0.70)
     high_e = feats.get("high_energy_ratio", 0.01)
 
     if double_reverb > 0.65:
-        replay_score += 0.50
-        real_score -= 0.45
+        replay_score += 0.55
+        real_score -= 0.50
 
-    # Mobile phone speaker sharp roll-off
-    if low_e < 0.002 and high_e < 0.003:
-        replay_score += 0.40
-        real_score -= 0.35
+    # Mobile/loudspeaker bandpass roll-off (concentrated midband + attenuated lows & highs)
+    if mid_e > 0.94 and low_e < 0.002 and high_e < 0.003:
+        replay_score += 0.52
+        real_score -= 0.48
 
     # 2. Logical Access (LA) Synthetic / TTS Voice checks
     jitter = feats.get("jitter_pct", 1.0)
     hf_flat = feats.get("hf_spectral_flatness", 0.03)
     pitch_std = feats.get("pitch_std_hz", 15.0)
 
-    # Robotic vocoder: zero jitter or unhuman static pitch
+    # Robotic vocoder: near-zero/erratic jitter with unnaturally flat pitch
     if (jitter < 0.12 or jitter > 8.0) and pitch_std < 5.0 and len(audio) > sr * 1.5:
-        synthetic_score += 0.45
-        real_score -= 0.40
+        synthetic_score += 0.55
+        real_score -= 0.50
 
-    if hf_flat > 0.28:
-        synthetic_score += 0.35
-        real_score -= 0.30
+    if hf_flat > 0.35:
+        synthetic_score += 0.52
+        real_score -= 0.48
 
-    # 3. Dynamic Range / Static recording check
-    if feats.get("dynamic_range_db", 25.0) < 8.0:
-        recorded_score += 0.40
-        real_score -= 0.35
+    # 3. Dynamic Range / Static over-compressed recording check
+    if feats.get("dynamic_range_db", 25.0) < 7.0:
+        recorded_score += 0.52
+        real_score -= 0.48
 
     # Normalization
     raw_scores = {

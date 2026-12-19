@@ -114,11 +114,13 @@ const livenessRunningRef = useRef(false);
 
   // Mic
   const [micStream, setMicStream] = useState(null);
+  const [isRecordingVoice, setIsRecordingVoice] = useState(false);
 
   // Embeddings collected during session
   const faceEmbeddingRef = useRef(null);
   const voiceEmbeddingRef = useRef(null);
   const faceFrameRef = useRef(null);
+  const voiceAntispoofRef = useRef(null);
 
   // Animated waveform ticker
   const [tick, setTick] = useState(0);
@@ -299,17 +301,21 @@ const runLivenessCheck = async () => {
   const firstTurn = Math.random() < 0.5 ? "left" : "right";
   const secondTurn = firstTurn === "left" ? "right" : "left";
   const blinkStageTimeout = 7000;
+  const noFaceTimeout = 4000; // Switch to voice-only quickly if no face is presented
+  const headTurnAfterBlinkTimeout = 8000; // Allow blink-verified liveness if user cannot turn neck
 
   setLivenessStep("blink");
-  setLivenessMessage("Please blink your eyes.");
+  setLivenessMessage("Look at the camera to blink, or wait for voice-only mode.");
 
   let stage = "blink";
   const earHistory = [];
   let headStart = null;
   let stageStartedAt = null;
+  let sawFace = false;
+  let blinkVerified = false;
 
   const startTime = Date.now();
-  const timeout = 30000; // Keep the existing overall 30-second limit.
+  const timeout = 30000; // Overall 30-second limit when a face is present.
 
   while (
     Date.now() - startTime < timeout &&
@@ -319,6 +325,12 @@ const runLivenessCheck = async () => {
       const frame = captureFrame();
 
       if (!frame) {
+        if (!sawFace && Date.now() - startTime >= noFaceTimeout) {
+          livenessRunningRef.current = false;
+          setLivenessStep("skipped");
+          setLivenessMessage("No face detected — proceeding with voice authentication.");
+          return { passed: false, sawFace: false };
+        }
         await new Promise((resolve) => setTimeout(resolve, 200));
         continue;
       }
@@ -332,6 +344,12 @@ const runLivenessCheck = async () => {
       });
 
       if (!res.ok) {
+        if (!sawFace && Date.now() - startTime >= noFaceTimeout) {
+          livenessRunningRef.current = false;
+          setLivenessStep("skipped");
+          setLivenessMessage("Face check unavailable — proceeding with voice authentication.");
+          return { passed: false, sawFace: false };
+        }
         await new Promise((resolve) => setTimeout(resolve, 200));
         continue;
       }
@@ -339,12 +357,20 @@ const runLivenessCheck = async () => {
       const data = await res.json();
 
       if (!data.face_detected) {
+        if (!sawFace && Date.now() - startTime >= noFaceTimeout) {
+          livenessRunningRef.current = false;
+          setLivenessStep("skipped");
+          setLivenessMessage("No face detected — proceeding with voice authentication.");
+          return { passed: false, sawFace: false };
+        }
         setLivenessMessage(
           "Face not detected. Please look at the camera."
         );
         await new Promise((resolve) => setTimeout(resolve, 200));
         continue;
       }
+
+      sawFace = true;
 
       const nosePosition = Number(data.nose_position);
       if (!Number.isFinite(nosePosition)) {
@@ -357,11 +383,21 @@ const runLivenessCheck = async () => {
         stageStartedAt = Date.now();
       }
 
+      const leftEAR = Number(data.left_ear);
+      const rightEAR = Number(data.right_ear);
+      const avgEarForDebug =
+        Number.isFinite(leftEAR) && Number.isFinite(rightEAR)
+          ? Number(((leftEAR + rightEAR) / 2).toFixed(3))
+          : 0;
+
+      setLivenessDebug({
+        ear: avgEarForDebug,
+        eyesClosed: Boolean(data.eyes_closed),
+        nose: Number(nosePosition.toFixed(3)),
+      });
+
       // STEP 1: Try the normal blink challenge first.
       if (stage === "blink") {
-        const leftEAR = Number(data.left_ear);
-        const rightEAR = Number(data.right_ear);
-
         if (Number.isFinite(leftEAR) && Number.isFinite(rightEAR)) {
           const averageEAR = (leftEAR + rightEAR) / 2;
           earHistory.push(averageEAR);
@@ -386,6 +422,7 @@ const runLivenessCheck = async () => {
           }
 
           if (blinkDetected) {
+            blinkVerified = true;
             stage = firstTurn;
             headStart = nosePosition;
             stageStartedAt = Date.now();
@@ -433,6 +470,16 @@ const runLivenessCheck = async () => {
           setLivenessMessage(
             `${firstTurn.toUpperCase()} movement detected ✓ Now slowly turn your head ${secondTurn.toUpperCase()}.`
           );
+        } else if (
+          blinkVerified &&
+          stageStartedAt !== null &&
+          Date.now() - stageStartedAt >= headTurnAfterBlinkTimeout
+        ) {
+          stage = "passed";
+          setLivenessStep("passed");
+          setLivenessMessage("Blink liveness verified ✓");
+          livenessRunningRef.current = false;
+          return { passed: true, sawFace: true };
         }
       }
 
@@ -452,7 +499,17 @@ const runLivenessCheck = async () => {
           setLivenessStep("passed");
           setLivenessMessage("Liveness verification passed ✓");
           livenessRunningRef.current = false;
-          return true;
+          return { passed: true, sawFace: true };
+        } else if (
+          blinkVerified &&
+          stageStartedAt !== null &&
+          Date.now() - stageStartedAt >= headTurnAfterBlinkTimeout
+        ) {
+          stage = "passed";
+          setLivenessStep("passed");
+          setLivenessMessage("Blink liveness verified ✓");
+          livenessRunningRef.current = false;
+          return { passed: true, sawFace: true };
         }
       }
 
@@ -464,11 +521,16 @@ const runLivenessCheck = async () => {
   }
 
   livenessRunningRef.current = false;
+  if (!sawFace) {
+    setLivenessStep("skipped");
+    setLivenessMessage("No face detected — proceeding with voice authentication.");
+    return { passed: false, sawFace: false };
+  }
   setLivenessStep("failed");
   setLivenessMessage(
-    "Liveness verification failed. Please try again."
+    "Face liveness failed — proceeding with voice verification."
   );
-  return false;
+  return { passed: false, sawFace: true };
 };
 
   // ── WAV encoding helpers (same as Enroll) ────────────────────────────────
@@ -527,6 +589,9 @@ const runLivenessCheck = async () => {
             body: JSON.stringify({ audio: wavBase64 }),  // uses same defaults as enrollment
           });
           const data = await res.json();
+          if (data.antispoof) {
+            voiceAntispoofRef.current = data.antispoof;
+          }
           if (data.accepted && data.embedding?.length) {
             voiceEmbeddingRef.current = data.embedding;
             resolve(true);
@@ -550,78 +615,84 @@ const runLivenessCheck = async () => {
     faceEmbeddingRef.current = null;
     voiceEmbeddingRef.current = null;
     faceFrameRef.current = null;
+    voiceAntispoofRef.current = null;
+    setLivenessDebug({ ear: 0, eyesClosed: false, nose: 0 });
 
-   // Ensure camera is active
-const camera = await startCamera();
+    // Ensure camera is active (best-effort; voice-only can still proceed without camera)
+    const camera = await startCamera();
 
-if (!camera) {
-  setPhase("result");
-  setAuthResult({
-    result: "denied",
-    reason: "Camera could not be started.",
-    faceScore: 0,
-    voiceScore: 0,
-    fusedScore: 0,
-  });
-  return;
-}
+    // ──────────────── FACE LIVENESS FIRST (IF CAMERA AVAILABLE) ──────────────
+    let liveness = { passed: false, sawFace: false };
+    if (camera) {
+      liveness = await runLivenessCheck();
+    } else {
+      setLivenessStep("skipped");
+      setLivenessMessage("Camera unavailable — proceeding with voice authentication.");
+    }
 
-// ──────────────── LIVENESS FIRST ────────────────
+    // ──────────────── START VOICE CAPTURE ────────────────────────────────────
+    let activeMic = null;
+    try {
+      activeMic = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      setMicStream(activeMic);
+    } catch (e) {
+      console.error("Mic error:", e);
+    }
 
-const livenessPassed = await runLivenessCheck();
+    if (!liveness.passed && !activeMic) {
+      setPhase("result");
+      setAuthResult({
+        result: "denied",
+        reason: liveness.sawFace
+          ? "Face liveness verification failed and microphone is unavailable."
+          : "Neither face nor microphone input could be captured.",
+        faceScore: 0,
+        voiceScore: 0,
+        fusedScore: 0,
+      });
+      return;
+    }
 
-if (!livenessPassed) {
-  setPhase("result");
+    // ──────────────── FACE (IF LIVENESS PASSED) + VOICE CAPTURE ──────────────
+    setIsRecordingVoice(Boolean(activeMic));
+    if (activeMic) {
+      setLivenessMessage(
+        liveness.passed
+          ? "Liveness passed ✓ Recording voice passphrase…"
+          : "Recording voice passphrase (voice-only mode)…"
+      );
+    }
 
-  setAuthResult({
-    result: "denied",
-    reason: "Liveness verification failed.",
-    faceScore: 0,
-    voiceScore: 0,
-    fusedScore: 0,
-  });
+    const [faceCaptured, voiceCaptured] = await Promise.all([
+      liveness.passed ? captureFaceEmbedding() : Promise.resolve(false),
+      captureVoiceEmbedding(activeMic),
+    ]);
+    setIsRecordingVoice(false);
 
-  return;
-}
+    const hasVoiceAntispoofBlock =
+      voiceAntispoofRef.current && !voiceAntispoofRef.current.is_live;
 
-// ──────────────── START VOICE CAPTURE ────────────────
-
-let activeMic = null;
-
-try {
-  activeMic = await navigator.mediaDevices.getUserMedia({
-    audio: {
-      echoCancellation: true,
-      noiseSuppression: true,
-      autoGainControl: true,
-    },
-  });
-
-  setMicStream(activeMic);
-} catch (e) {
-  console.error("Mic error:", e);
-}
-
-// ──────────────── FACE + VOICE CAPTURE ────────────────
-
-const [faceCaptured] = await Promise.all([
-  captureFaceEmbedding(),
-  captureVoiceEmbedding(activeMic),
-]);
-
-if (!faceCaptured) {
-  activeMic?.getTracks().forEach((track) => track.stop());
-  setMicStream(null);
-  setPhase("result");
-  setAuthResult({
-    result: "denied",
-    reason: "Not enough valid face frames were captured. Please face the camera and try again.",
-    faceScore: 0,
-    voiceScore: 0,
-    fusedScore: 0,
-  });
-  return;
-}
+    if (!faceCaptured && !voiceCaptured && !hasVoiceAntispoofBlock) {
+      activeMic?.getTracks().forEach((track) => track.stop());
+      setMicStream(null);
+      setPhase("result");
+      setAuthResult({
+        result: "denied",
+        reason: liveness.sawFace && !liveness.passed
+          ? "Face liveness failed and voice could not be verified. Please speak clearly or retry."
+          : "Could not capture valid face frames or voice audio. Please try again.",
+        faceScore: 0,
+        voiceScore: 0,
+        fusedScore: 0,
+      });
+      return;
+    }
 
 setPhase("processing");
 
@@ -633,6 +704,7 @@ const result = await api.authenticate({
   voiceEmbedding: voiceEmbeddingRef.current,
   robotId: selectedRobot,
   faceFrame: faceFrameRef.current,
+  voiceAntispoof: voiceAntispoofRef.current,
 });
 
       setFaceScore(result.faceScore);
@@ -659,8 +731,10 @@ const result = await api.authenticate({
 
   setPhase("idle");
 
+  setIsRecordingVoice(false);
   setLivenessStep("idle");
   setLivenessMessage("Liveness check not started.");
+  setLivenessDebug({ ear: 0, eyesClosed: false, nose: 0 });
 
   setFaceScore(0);
   setVoiceScore(0);
@@ -670,6 +744,7 @@ const result = await api.authenticate({
   faceEmbeddingRef.current = null;
   voiceEmbeddingRef.current = null;
   faceFrameRef.current = null;
+  voiceAntispoofRef.current = null;
 };
 
   const isRunning = phase === "capturing" || phase === "processing";
@@ -752,6 +827,10 @@ const result = await api.authenticate({
   : phase === "capturing"
   ? livenessStep === "passed"
     ? "Liveness passed ✓"
+    : livenessStep === "skipped"
+    ? "Voice-only mode"
+    : livenessStep === "failed"
+    ? "Liveness failed"
     : "Liveness check…"
   : phase === "processing"
   ? "Processing embedding…"
@@ -782,7 +861,7 @@ const result = await api.authenticate({
               <div className="mt-5 flex items-center justify-between text-[11px] text-primary-foreground/60">
                 <span className="flex items-center gap-1.5">
                   <Waves className="h-3 w-3" />
-                  {phase === "capturing" ? "Recording passphrase…" : "Passphrase channel"}
+                  {isRecordingVoice ? "Recording passphrase (5s)…" : "Passphrase channel"}
                 </span>
                 <span>
                   {phase === "result" && voiceEmbeddingRef.current
@@ -858,6 +937,8 @@ const result = await api.authenticate({
     <StatusBadge tone="info">
       {livenessStep === "passed"
         ? "Liveness verified ✓"
+        : livenessStep === "skipped"
+        ? "Voice-only mode"
         : "Liveness verification"}
     </StatusBadge>
 

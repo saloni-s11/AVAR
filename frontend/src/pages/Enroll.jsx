@@ -41,6 +41,7 @@ export default function Enroll() {
   const [stream, setStream] = useState(null);
   const [faceImages, setFaceImages] = useState([]);       // InsightFace-processed crops
   const [faceEmbeddings, setFaceEmbeddings] = useState([]); // 512-d embeddings
+  const [faceAntiSpoofFrame, setFaceAntiSpoofFrame] = useState(null); // raw frame for MiniFASNet PAD
   const [isScanning, setIsScanning] = useState(false);
 
   // Microphone States
@@ -185,17 +186,13 @@ export default function Enroll() {
                   setVoiceEmbeddings((prev) => [...prev, result.embedding || []]);
                   setVoiceProgress((prev) => Math.min(prev + 1, 2));
                   setVoiceStatus(
-                    `✓ Clip accepted — SNR ${result.snr_db} dB, voice activity ${(result.vad_ratio * 100).toFixed(0)}%`
+                    `✓ Clip accepted (Live Speaker) — SNR ${result.snr_db} dB, voice activity ${(result.vad_ratio * 100).toFixed(0)}%`
                   );
                 } else {
                   setVoiceStatus(`✗ ${result.reject_reason}`);
                 }
               } else {
-                // Pipeline server error — accept clip as-is
-                setVoiceAudios((prev) => [...prev, base64Audio]);
-                setVoiceEmbeddings((prev) => [...prev, []]);
-                setVoiceProgress((prev) => Math.min(prev + 1, 2));
-                setVoiceStatus("✓ Clip saved (pipeline unavailable).");
+                setVoiceStatus("✗ Voice pipeline unavailable. Please ensure the AI server is running.");
               }
             } catch (err) {
               console.error("Voice processing error:", err);
@@ -239,8 +236,10 @@ export default function Enroll() {
     setFaceProgress(0);
     setFaceImages([]);
     setFaceEmbeddings([]);
+    setFaceAntiSpoofFrame(null);
 
     let captured = 0;
+    let rawAntiSpoofFrame = null;
     const collectedImages = [];
     const collectedEmbeddings = [];
 
@@ -260,6 +259,10 @@ export default function Enroll() {
         if (response.ok) {
           const result = await response.json();
           if (result.face_detected && result.processed_image) {
+            if (!rawAntiSpoofFrame) {
+              rawAntiSpoofFrame = dataUrl;
+              setFaceAntiSpoofFrame(dataUrl);
+            }
             // Store the InsightFace-processed crop, not the raw webcam frame
             collectedImages.push(result.processed_image);
             collectedEmbeddings.push(result.embedding || []);
@@ -269,23 +272,9 @@ export default function Enroll() {
             setFaceProgress(captured);
           }
           // If face not detected in this frame, skip it (don't store)
-        } else {
-          // Pipeline server error — fall back to raw frame
-          collectedImages.push(dataUrl);
-          collectedEmbeddings.push([]);
-          captured++;
-          setFaceImages([...collectedImages]);
-          setFaceEmbeddings([...collectedEmbeddings]);
-          setFaceProgress(captured);
         }
       } catch {
-        // Pipeline server unreachable — fall back to raw frame
-        collectedImages.push(dataUrl);
-        collectedEmbeddings.push([]);
-        captured++;
-        setFaceImages([...collectedImages]);
-        setFaceEmbeddings([...collectedEmbeddings]);
-        setFaceProgress(captured);
+        // Ignore transient fetch errors; do not store unverified raw frames
       }
     }
 
@@ -324,6 +313,7 @@ export default function Enroll() {
         voiceSamples: voiceProgress,
         faceImages,
         faceEmbeddings,
+        faceAntiSpoofFrame,
         voiceAudios,
         voiceEmbeddings,
       });

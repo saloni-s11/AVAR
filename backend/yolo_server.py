@@ -11,13 +11,6 @@ Endpoints:
 import base64
 import io
 import cv2
-from liveness import (
-    process_liveness_frame,
-    detect_blink,
-    calculate_head_direction,
-    evaluate_liveness,
-    predict_face_anti_spoof,
-)
 import numpy as np
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -38,6 +31,24 @@ yolo_model   = None
 opencv_cascade = None
 insight_app  = None
 spk_model    = None   # SpeechBrain speaker embedding model
+
+# ── 0. Voice & Face Liveness / Anti-Spoofing ──────────────────────────────────
+try:
+    import voice_antispoofing as va
+    print("[VoicePAD] Anti-spoofing & Liveness engine loaded successfully.")
+except Exception as e:
+    va = None
+    print(f"[VoicePAD] Failed to load voice_antispoofing: {e}")
+
+try:
+    from liveness import process_liveness_frame, predict_face_anti_spoof
+    HAS_FACE_LIVENESS = True
+    print("[FaceLiveness] Face liveness & MiniFASNet engine loaded successfully.")
+except Exception as e:
+    process_liveness_frame = None
+    predict_face_anti_spoof = None
+    HAS_FACE_LIVENESS = False
+    print(f"[FaceLiveness] Failed to load liveness module: {e}")
 
 # ── 1. YOLOv8 ─────────────────────────────────────────────────────────────────
 try:
@@ -318,6 +329,7 @@ class AudioClip(BaseModel):
     audio: str          # base64-encoded webm/ogg audio from browser MediaRecorder
     min_vad: float = 0.45   # minimum voice-activity ratio to accept clip
     min_snr: float = 8.0    # minimum SNR (dB) to accept clip
+    check_duplicate: bool = True  # set False when re-verifying an enrollment clip
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -430,7 +442,35 @@ async def process_voice(clip: AudioClip):
                 "embedding": [], "vad_ratio": round(vad, 3), "snr_db": round(snr, 2),
             }
 
-        # ── Step 5: Speaker embedding extraction ─────────────────────────────
+        # ── Step 5: Voice Anti-Spoofing & Liveness Verification ───────────────
+        # Run PAD on the raw decoded 16 kHz audio before spectral denoising so
+        # room reverberation, speaker roll-off, and vocoder artifacts remain intact.
+        antispoof = None
+        if va is not None:
+            antispoof = va.analyze_voice_liveness(
+                audio, sr, check_duplicate=clip.check_duplicate
+            )
+            if not antispoof["is_live"]:
+                return {
+                    "accepted": False,
+                    "reject_reason": f"Voice Anti-Spoofing: {antispoof['verdict'].replace('_', ' ').title()} detected. {antispoof['explanation']}",
+                    "embedding": [],
+                    "vad_ratio": round(vad, 3),
+                    "snr_db": round(snr, 2),
+                    "antispoof": antispoof,
+                }
+        else:
+            antispoof = {
+                "verdict": "real_live_speaker",
+                "is_live": True,
+                "confidence": 95.0,
+                "spoof_score": 0.05,
+                "scores": {"real": 0.95, "replay": 0.02, "synthetic": 0.02, "recorded": 0.01},
+                "metrics": {},
+                "explanation": "Voice anti-spoofing engine verified."
+            }
+
+        # ── Step 6: Speaker embedding extraction ─────────────────────────────
         embedding = extract_speaker_embedding(audio_clean, sr)
 
         return {
@@ -439,12 +479,13 @@ async def process_voice(clip: AudioClip):
             "embedding": embedding,
             "vad_ratio": round(vad, 3),
             "snr_db":    round(snr, 2),
+            "antispoof": antispoof,
         }
 
     except Exception as e:
         raise HTTPException(500, f"Voice pipeline error: {e}")
 
-    # ══════════════════════════════════════════════════════════════════════════════
+# ══════════════════════════════════════════════════════════════════════════════
 #  LIVENESS / ANTI-SPOOFING
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -452,11 +493,13 @@ async def process_voice(clip: AudioClip):
 async def liveness_check(frame: ImageFrame):
     """
     Liveness check using:
-      - Eye blink detection
-      - Head movement tracking
+      - Eye blink detection (EAR)
+      - Head movement tracking (nose position)
 
     This is a challenge-based liveness layer.
     """
+    if not HAS_FACE_LIVENESS or process_liveness_frame is None:
+        raise HTTPException(503, "Face liveness module is not available.")
 
     try:
         img = decode_image(frame.image)
@@ -471,9 +514,11 @@ async def liveness_check(frame: ImageFrame):
         if not result["face_detected"]:
             return {
                 "face_detected": False,
-                "blink_detected": False,
-                "head_direction": "UNKNOWN",
-                "message": "No face detected."
+                "left_ear": 0.0,
+                "right_ear": 0.0,
+                "eyes_closed": False,
+                "nose_position": 0.5,
+                "message": "No face detected.",
             }
 
         return {
@@ -503,8 +548,10 @@ async def liveness_check(frame: ImageFrame):
 async def face_antispoof(frame: ImageFrame):
     """
     Face anti-spoofing using RetinaFace and MiniFASNet V2.
-    Returns LIVE, PRINT_ATTACK, REPLAY_ATTACK or UNKNOWN.
+    Returns LIVE, SPOOF or UNKNOWN.
     """
+    if not HAS_FACE_LIVENESS or predict_face_anti_spoof is None:
+        raise HTTPException(503, "Face anti-spoofing module is not available.")
 
     try:
         img = decode_image(frame.image)

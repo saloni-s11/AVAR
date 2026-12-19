@@ -2,9 +2,16 @@
 import os
 import math
 import cv2
-import mediapipe as mp
 import onnxruntime as ort
 import numpy as np
+
+try:
+    import mediapipe as mp
+    HAS_MEDIAPIPE = True
+except ImportError:
+    mp = None
+    HAS_MEDIAPIPE = False
+    print("[Liveness] mediapipe not installed — using RetinaFace + OpenCV fallback.")
 
 
 # Debug image writing is disabled by default to avoid persisting biometric crops.
@@ -50,30 +57,38 @@ anti_spoof_session = ort.InferenceSession(
 
 
 # ============================================================
-# MediaPipe Face Landmarker
+# MediaPipe Face Landmarker (with OpenCV fallback)
 # ============================================================
 
-BaseOptions = mp.tasks.BaseOptions
-FaceLandmarker = mp.tasks.vision.FaceLandmarker
-FaceLandmarkerOptions = mp.tasks.vision.FaceLandmarkerOptions
-VisionRunningMode = mp.tasks.vision.RunningMode
-
+landmarker = None
 LANDMARKER_MODEL = os.path.join(BASE_DIR, "face_landmarker.task")
 
-if not os.path.isfile(LANDMARKER_MODEL):
-    raise FileNotFoundError(
-        f"Cannot find Face Landmarker model: {LANDMARKER_MODEL}"
-    )
+if HAS_MEDIAPIPE and os.path.isfile(LANDMARKER_MODEL):
+    try:
+        BaseOptions = mp.tasks.BaseOptions
+        FaceLandmarker = mp.tasks.vision.FaceLandmarker
+        FaceLandmarkerOptions = mp.tasks.vision.FaceLandmarkerOptions
+        VisionRunningMode = mp.tasks.vision.RunningMode
 
-options = FaceLandmarkerOptions(
-    base_options=BaseOptions(
-        model_asset_path=LANDMARKER_MODEL
-    ),
-    running_mode=VisionRunningMode.IMAGE,
-    num_faces=1,
+        options = FaceLandmarkerOptions(
+            base_options=BaseOptions(
+                model_asset_path=LANDMARKER_MODEL
+            ),
+            running_mode=VisionRunningMode.IMAGE,
+            num_faces=1,
+        )
+        landmarker = FaceLandmarker.create_from_options(options)
+        print("[Liveness] MediaPipe FaceLandmarker loaded successfully.")
+    except Exception as e:
+        print(f"[Liveness] MediaPipe FaceLandmarker failed to load, using OpenCV fallback: {e}")
+
+eye_cascade = cv2.CascadeClassifier(
+    cv2.data.haarcascades + "haarcascade_eye_tree_eyeglasses.xml"
 )
-
-landmarker = FaceLandmarker.create_from_options(options)
+if eye_cascade.empty():
+    eye_cascade = cv2.CascadeClassifier(
+        cv2.data.haarcascades + "haarcascade_eye.xml"
+    )
 
 
 # ============================================================
@@ -120,6 +135,51 @@ def eye_aspect_ratio(landmarks, eye_indices, width, height):
 # Process one frame
 # ============================================================
 
+def _detect_best_face_retinaface(frame, conf_threshold=0.3):
+    """Detect the highest-confidence face box (left, top, right, bottom) using RetinaFace."""
+    height, width = frame.shape[:2]
+    if height < 2 or width < 2:
+        return None
+
+    aspect_ratio = width / height
+    detector_frame = frame.copy()
+    if width * height >= 192 * 192:
+        detector_frame = cv2.resize(
+            detector_frame,
+            (
+                max(1, int(192 * math.sqrt(aspect_ratio))),
+                max(1, int(192 / math.sqrt(aspect_ratio))),
+            ),
+            interpolation=cv2.INTER_LINEAR,
+        )
+
+    blob = cv2.dnn.blobFromImage(
+        detector_frame,
+        scalefactor=1.0,
+        size=(detector_frame.shape[1], detector_frame.shape[0]),
+        mean=(104, 117, 123),
+    )
+
+    face_detector.setInput(blob, "data")
+    detections = np.asarray(face_detector.forward("detection_out")).reshape(-1, 7)
+    if detections.size == 0:
+        return None
+
+    detection = detections[int(np.argmax(detections[:, 2]))]
+    if float(detection[2]) < conf_threshold:
+        return None
+
+    det_h, det_w = detector_frame.shape[:2]
+    left = max(0, min(int(detection[3] * det_w * width / det_w), width - 1))
+    top = max(0, min(int(detection[4] * det_h * height / det_h), height - 1))
+    right = max(0, min(int(detection[5] * det_w * width / det_w), width - 1))
+    bottom = max(0, min(int(detection[6] * det_h * height / det_h), height - 1))
+
+    if right - left + 1 <= 1 or bottom - top + 1 <= 1:
+        return None
+    return left, top, right, bottom
+
+
 def process_liveness_frame(frame):
     if frame is None:
         return {
@@ -131,16 +191,39 @@ def process_liveness_frame(frame):
         }
 
     height, width = frame.shape[:2]
-    rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
-    mp_image = mp.Image(
-        image_format=mp.ImageFormat.SRGB,
-        data=rgb,
-    )
+    if landmarker is not None:
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        mp_image = mp.Image(
+            image_format=mp.ImageFormat.SRGB,
+            data=rgb,
+        )
+        result = landmarker.detect(mp_image)
 
-    result = landmarker.detect(mp_image)
+        if not result.face_landmarks:
+            return {
+                "face_detected": False,
+                "left_ear": 0.0,
+                "right_ear": 0.0,
+                "eyes_closed": False,
+                "nose_position": 0.5,
+            }
 
-    if not result.face_landmarks:
+        landmarks = result.face_landmarks[0]
+        left_ear = eye_aspect_ratio(landmarks, LEFT_EYE, width, height)
+        right_ear = eye_aspect_ratio(landmarks, RIGHT_EYE, width, height)
+        average_ear = (left_ear + right_ear) / 2.0
+        return {
+            "face_detected": True,
+            "left_ear": float(left_ear),
+            "right_ear": float(right_ear),
+            "eyes_closed": bool(average_ear < 0.21),
+            "nose_position": float(landmarks[NOSE_TIP].x),
+        }
+
+    # Fallback when MediaPipe is unavailable: RetinaFace box + OpenCV eye cascade
+    box = _detect_best_face_retinaface(frame)
+    if box is None:
         return {
             "face_detected": False,
             "left_ear": 0.0,
@@ -149,23 +232,24 @@ def process_liveness_frame(frame):
             "nose_position": 0.5,
         }
 
-    landmarks = result.face_landmarks[0]
+    left, top, right, bottom = box
+    nose_position = ((left + right) / 2.0) / max(1, width)
 
-    left_ear = eye_aspect_ratio(
-        landmarks, LEFT_EYE, width, height
-    )
-    right_ear = eye_aspect_ratio(
-        landmarks, RIGHT_EYE, width, height
-    )
-
-    average_ear = (left_ear + right_ear) / 2.0
-    eyes_closed = average_ear < 0.21
-    nose_position = landmarks[NOSE_TIP].x
+    eyes_closed = False
+    est_ear = 0.28
+    if not eye_cascade.empty():
+        upper_bottom = top + max(1, int((bottom - top) * 0.55))
+        gray_roi = cv2.cvtColor(frame[top:upper_bottom, left:right], cv2.COLOR_BGR2GRAY)
+        if gray_roi.size > 0:
+            eyes = eye_cascade.detectMultiScale(gray_roi, 1.1, 3, minSize=(15, 15))
+            if len(eyes) == 0:
+                eyes_closed = True
+                est_ear = 0.16
 
     return {
         "face_detected": True,
-        "left_ear": float(left_ear),
-        "right_ear": float(right_ear),
+        "left_ear": float(est_ear),
+        "right_ear": float(est_ear),
         "eyes_closed": bool(eyes_closed),
         "nose_position": float(nose_position),
     }
@@ -203,82 +287,16 @@ def predict_face_anti_spoof(frame):
         }
 
     height, width = frame.shape[:2]
-
-    if height < 2 or width < 2:
+    box = _detect_best_face_retinaface(frame, conf_threshold=0.3)
+    if box is None:
         return {
             "anti_spoof_label": "UNKNOWN",
             "anti_spoof_scores": None,
         }
 
-    # Resize for RetinaFace detection
-    aspect_ratio = width / height
-    detector_frame = frame.copy()
-
-    if width * height >= 192 * 192:
-        detector_frame = cv2.resize(
-            detector_frame,
-            (
-                max(1, int(192 * math.sqrt(aspect_ratio))),
-                max(1, int(192 / math.sqrt(aspect_ratio))),
-            ),
-            interpolation=cv2.INTER_LINEAR,
-        )
-
-    blob = cv2.dnn.blobFromImage(
-        detector_frame,
-        scalefactor=1.0,
-        size=(detector_frame.shape[1], detector_frame.shape[0]),
-        mean=(104, 117, 123),
-    )
-
-    face_detector.setInput(blob, "data")
-    detections = face_detector.forward("detection_out")
-    detections = np.asarray(detections).reshape(-1, 7)
-
-    if detections.size == 0:
-        return {
-            "anti_spoof_label": "UNKNOWN",
-            "anti_spoof_scores": None,
-        }
-
-    # Highest-confidence face
-    best_index = int(np.argmax(detections[:, 2]))
-    detection = detections[best_index]
-    confidence = float(detection[2])
-
-    if confidence < 0.3:
-        return {
-            "anti_spoof_label": "UNKNOWN",
-            "anti_spoof_scores": None,
-        }
-
-    detector_height, detector_width = detector_frame.shape[:2]
-
-    # Detection coordinates are relative to detector input
-    left = int(detection[3] * detector_width)
-    top = int(detection[4] * detector_height)
-    right = int(detection[5] * detector_width)
-    bottom = int(detection[6] * detector_height)
-
-    # Map resized-image coordinates back to original frame
-    left = int(left * width / detector_width)
-    right = int(right * width / detector_width)
-    top = int(top * height / detector_height)
-    bottom = int(bottom * height / detector_height)
-
-    left = max(0, min(left, width - 1))
-    right = max(0, min(right, width - 1))
-    top = max(0, min(top, height - 1))
-    bottom = max(0, min(bottom, height - 1))
-
+    left, top, right, bottom = box
     box_w = right - left + 1
     box_h = bottom - top + 1
-
-    if box_w <= 1 or box_h <= 1:
-        return {
-            "anti_spoof_label": "UNKNOWN",
-            "anti_spoof_scores": None,
-        }
 
     # Expand crop around face, keeping it inside the frame
     scale = min(
