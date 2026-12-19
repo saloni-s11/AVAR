@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Camera, CheckCircle2, Mic, Play, ShieldCheck,
   ShieldX, Waves, XCircle,
@@ -95,18 +95,18 @@ const livenessRunningRef = useRef(false);
   const streamRef = useRef(null);
   const [camError, setCamError] = useState(null);
 
-  // Assign stream to video element whenever either node or stream changes
-  const setVideoRef = (node) => {
+  // Assign stream to video element safely without re-binding on every render (prevents black flicker)
+  const setVideoRef = useCallback((node) => {
     videoRef.current = node;
-    if (node && streamRef.current) {
+    if (node && streamRef.current && node.srcObject !== streamRef.current) {
       node.srcObject = streamRef.current;
       node.play().catch(() => {});
     }
-  };
+  }, []);
 
-  // Keep video element in sync if stream changes after mount
+  // Keep video element in sync only when camStream actually changes
   useEffect(() => {
-    if (videoRef.current && camStream) {
+    if (videoRef.current && camStream && videoRef.current.srcObject !== camStream) {
       videoRef.current.srcObject = camStream;
       videoRef.current.play().catch(() => {});
     }
@@ -141,7 +141,7 @@ const livenessRunningRef = useRef(false);
   const startCamera = async () => {
     setCamError(null);
     if (streamRef.current && streamRef.current.active) {
-      if (videoRef.current) {
+      if (videoRef.current && videoRef.current.srcObject !== streamRef.current) {
         videoRef.current.srcObject = streamRef.current;
         videoRef.current.play().catch(() => {});
       }
@@ -309,6 +309,7 @@ const runLivenessCheck = async () => {
 
   let stage = "blink";
   const earHistory = [];
+  let openEarBaseline = 0;
   let headStart = null;
   let stageStartedAt = null;
   let sawFace = false;
@@ -331,7 +332,7 @@ const runLivenessCheck = async () => {
           setLivenessMessage("No face detected — proceeding with voice authentication.");
           return { passed: false, sawFace: false };
         }
-        await new Promise((resolve) => setTimeout(resolve, 200));
+        await new Promise((resolve) => setTimeout(resolve, stage === "blink" ? 40 : 140));
         continue;
       }
 
@@ -350,7 +351,7 @@ const runLivenessCheck = async () => {
           setLivenessMessage("Face check unavailable — proceeding with voice authentication.");
           return { passed: false, sawFace: false };
         }
-        await new Promise((resolve) => setTimeout(resolve, 200));
+        await new Promise((resolve) => setTimeout(resolve, stage === "blink" ? 40 : 140));
         continue;
       }
 
@@ -366,7 +367,7 @@ const runLivenessCheck = async () => {
         setLivenessMessage(
           "Face not detected. Please look at the camera."
         );
-        await new Promise((resolve) => setTimeout(resolve, 200));
+        await new Promise((resolve) => setTimeout(resolve, stage === "blink" ? 40 : 140));
         continue;
       }
 
@@ -374,7 +375,7 @@ const runLivenessCheck = async () => {
 
       const nosePosition = Number(data.nose_position);
       if (!Number.isFinite(nosePosition)) {
-        await new Promise((resolve) => setTimeout(resolve, 200));
+        await new Promise((resolve) => setTimeout(resolve, stage === "blink" ? 40 : 140));
         continue;
       }
 
@@ -402,22 +403,31 @@ const runLivenessCheck = async () => {
           const averageEAR = (leftEAR + rightEAR) / 2;
           earHistory.push(averageEAR);
 
-          if (earHistory.length > 12) {
+          if (earHistory.length > 20) {
             earHistory.shift();
           }
 
-          let closedFrames = 0;
+          if (averageEAR > openEarBaseline) {
+            openEarBaseline = averageEAR;
+          }
+
+          // Adaptive threshold handles both MediaPipe EAR and OpenCV fallback:
+          // detects an Open -> Closed (>= 1 frame) -> Open blink transition.
+          const closeCutoff = Math.max(0.22, openEarBaseline * 0.78);
+          let sawOpen = false;
+          let sawClosed = false;
           let blinkDetected = false;
 
           for (const ear of earHistory) {
-            if (ear < 0.21) {
-              closedFrames++;
-            } else {
-              if (closedFrames >= 2) {
+            const isClosed = ear < closeCutoff;
+            if (!isClosed) {
+              if (sawOpen && sawClosed) {
                 blinkDetected = true;
                 break;
               }
-              closedFrames = 0;
+              sawOpen = true;
+            } else if (sawOpen) {
+              sawClosed = true;
             }
           }
 
@@ -513,10 +523,10 @@ const runLivenessCheck = async () => {
         }
       }
 
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await new Promise((resolve) => setTimeout(resolve, stage === "blink" ? 40 : 140));
     } catch (error) {
       console.error("Liveness check error:", error);
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      await new Promise((resolve) => setTimeout(resolve, stage === "blink" ? 40 : 140));
     }
   }
 
@@ -782,15 +792,41 @@ const result = await api.authenticate({
 
             {/* Camera */}
             <div className="relative overflow-hidden rounded-lg border border-border bg-[oklch(0.20_0.02_250)]">
-              <div className="aspect-[4/3] w-full relative">
+              <style dangerouslySetInnerHTML={{__html: `
+                @keyframes scan {
+                  0% { top: 0%; }
+                  50% { top: 100%; }
+                  100% { top: 0%; }
+                }
+                .scan-line {
+                  animation: scan 2.5s linear infinite;
+                }
+              `}} />
+              <div className="aspect-[4/3] w-full relative overflow-hidden">
                 {/* Video always mounted so ref is stable — hidden when no stream */}
                 <video
                   ref={setVideoRef}
                   autoPlay
                   playsInline
                   muted
-                  className={`absolute inset-0 h-full w-full object-cover ${camStream ? "opacity-100" : "opacity-0"}`}
+                  className={`absolute inset-0 h-full w-full object-cover transform -scale-x-100 ${camStream ? "opacity-100" : "opacity-0"}`}
                 />
+                {camStream && isRunning && (
+                  <div className="absolute inset-x-0 h-1.5 bg-green-500 shadow-[0_0_12px_#22c55e] scan-line z-20 pointer-events-none" />
+                )}
+                {camStream && (
+                  <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
+                    {/* Corner brackets */}
+                    <div className="relative h-[78%] w-[58%]">
+                      <span className="absolute left-0 top-0 h-4 w-4 rounded-tl-md border-l-2 border-t-2 border-emerald-400/90" />
+                      <span className="absolute right-0 top-0 h-4 w-4 rounded-tr-md border-r-2 border-t-2 border-emerald-400/90" />
+                      <span className="absolute bottom-0 left-0 h-4 w-4 rounded-bl-md border-b-2 border-l-2 border-emerald-400/90" />
+                      <span className="absolute bottom-0 right-0 h-4 w-4 rounded-br-md border-b-2 border-r-2 border-emerald-400/90" />
+                      {/* Face distance oval guide */}
+                      <div className="absolute inset-x-[10%] inset-y-[6%] rounded-[9999px] border-2 border-dashed border-emerald-400/80 shadow-[0_0_16px_rgba(52,211,153,0.25)]" />
+                    </div>
+                  </div>
+                )}
                 {!camStream && (
                   <div className="absolute inset-0 grid place-items-center text-primary-foreground/60 p-4 text-center">
                     <div>
@@ -815,8 +851,7 @@ const result = await api.authenticate({
                 )}
               </div>
               <canvas ref={canvasRef} className="hidden" />
-              <div className="pointer-events-none absolute inset-6 rounded-md border border-primary-foreground/20" />
-              <div className="pointer-events-none absolute left-4 top-4 flex items-center gap-1.5 rounded-full bg-black/40 px-2 py-0.5 text-[11px] text-white">
+              <div className="pointer-events-none absolute left-4 top-4 z-20 flex items-center gap-1.5 rounded-full bg-black/40 px-2 py-0.5 text-[11px] text-white">
                 <span className={`h-1.5 w-1.5 rounded-full ${camStream ? (isRunning ? "animate-pulse bg-red-500" : "bg-emerald-500") : "bg-white/40"}`} />
                 {camStream ? (isRunning ? "LIVE SCAN" : "CAMERA ACTIVE") : "STANDBY"}
               </div>

@@ -120,24 +120,31 @@ def extract_forensic_features(audio: np.ndarray, sr: int = 16000) -> dict:
             periods = []
             min_lag = int(sr / 400)  # max 400 Hz
             max_lag = int(sr / 65)   # min 65 Hz
-            
-            step = max(1, len(voiced_frames) // 20)
-            for f in voiced_frames[::step]:
+            overlap = np.arange(frame_len, 0, -1, dtype=np.float32)
+
+            # Evaluate consecutive voiced frames (up to 150 frames ~1.5s of speech)
+            # so jitter reflects true cycle-to-cycle perturbation rather than cross-word jumps.
+            for f in voiced_frames[:150]:
                 f_norm = f - np.mean(f)
                 r = signal.correlate(f_norm, f_norm, mode="full")
-                r = r[len(r)//2:]
-                if len(r) > max_lag:
+                r = r[len(r)//2:] / overlap
+                if len(r) > max_lag and r[0] > 1e-9:
                     lag_window = r[min_lag:max_lag]
-                    best_lag = min_lag + np.argmax(lag_window)
-                    # Check peak significance
-                    if r[best_lag] > 0.3 * (r[0] + 1e-7):
+                    best_lag = min_lag + int(np.argmax(lag_window))
+                    if r[best_lag] > 0.35 * r[0]:
                         periods.append(best_lag)
 
             if len(periods) >= 3:
                 f0_estimates = [sr / p for p in periods if p > 0]
                 pitch_std = float(np.std(f0_estimates))
-                diffs = np.abs(np.diff(periods))
-                jitter = float(np.mean(diffs) / (np.mean(periods) + 1e-7) * 100)
+                # Only compute frame-to-frame jitter within continuous pitch segments
+                adj_diffs = [
+                    abs(periods[i] - periods[i - 1]) / ((periods[i] + periods[i - 1]) / 2.0)
+                    for i in range(1, len(periods))
+                    if abs(periods[i] - periods[i - 1]) / max(periods[i], periods[i - 1]) < 0.35
+                ]
+                if adj_diffs:
+                    jitter = float(np.mean(adj_diffs) * 100.0)
 
             if len(rms_voiced) > 5:
                 shimmer_diffs = np.abs(np.diff(rms_voiced))
@@ -218,12 +225,12 @@ def analyze_voice_liveness(
     mid_e = feats.get("mid_energy_ratio", 0.70)
     high_e = feats.get("high_energy_ratio", 0.01)
 
-    if double_reverb > 0.65:
+    if double_reverb > 0.72:
         replay_score += 0.55
         real_score -= 0.50
 
     # Mobile/loudspeaker bandpass roll-off (concentrated midband + attenuated lows & highs)
-    if mid_e > 0.94 and low_e < 0.002 and high_e < 0.003:
+    if mid_e > 0.96 and low_e < 0.0015 and high_e < 0.0015:
         replay_score += 0.52
         real_score -= 0.48
 
@@ -233,16 +240,22 @@ def analyze_voice_liveness(
     pitch_std = feats.get("pitch_std_hz", 15.0)
 
     # Robotic vocoder: near-zero/erratic jitter with unnaturally flat pitch
-    if (jitter < 0.12 or jitter > 8.0) and pitch_std < 5.0 and len(audio) > sr * 1.5:
+    if (jitter < 0.08 or jitter > 12.0) and pitch_std < 4.0 and len(audio) > sr * 1.5:
         synthetic_score += 0.55
         real_score -= 0.50
 
-    if hf_flat > 0.35:
-        synthetic_score += 0.52
-        real_score -= 0.48
+    # High-frequency flatness occurs naturally on unvoiced fricatives ("s", "f"),
+    # so treat it as supporting evidence rather than a standalone rejection when
+    # biological pitch variation and glottal jitter are normal.
+    if hf_flat > 0.45:
+        synthetic_score += 0.28
+        real_score -= 0.22
+        if pitch_std < 6.0 or jitter < 0.08 or jitter > 12.0:
+            synthetic_score += 0.35
+            real_score -= 0.35
 
     # 3. Dynamic Range / Static over-compressed recording check
-    if feats.get("dynamic_range_db", 25.0) < 7.0:
+    if feats.get("dynamic_range_db", 25.0) < 6.0:
         recorded_score += 0.52
         real_score -= 0.48
 

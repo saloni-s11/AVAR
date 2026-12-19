@@ -450,6 +450,7 @@ async def process_voice(clip: AudioClip):
             antispoof = va.analyze_voice_liveness(
                 audio, sr, check_duplicate=clip.check_duplicate
             )
+            print(f"[VoicePAD] verdict={antispoof['verdict']} live={antispoof['is_live']} metrics={antispoof.get('metrics')}")
             if not antispoof["is_live"]:
                 return {
                     "accepted": False,

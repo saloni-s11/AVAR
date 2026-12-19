@@ -83,11 +83,11 @@ if HAS_MEDIAPIPE and os.path.isfile(LANDMARKER_MODEL):
         print(f"[Liveness] MediaPipe FaceLandmarker failed to load, using OpenCV fallback: {e}")
 
 eye_cascade = cv2.CascadeClassifier(
-    cv2.data.haarcascades + "haarcascade_eye_tree_eyeglasses.xml"
+    cv2.data.haarcascades + "haarcascade_eye.xml"
 )
 if eye_cascade.empty():
     eye_cascade = cv2.CascadeClassifier(
-        cv2.data.haarcascades + "haarcascade_eye.xml"
+        cv2.data.haarcascades + "haarcascade_eye_tree_eyeglasses.xml"
     )
 
 
@@ -233,18 +233,38 @@ def process_liveness_frame(frame):
         }
 
     left, top, right, bottom = box
+    face_w = max(1, right - left)
+    face_h = max(1, bottom - top)
     nose_position = ((left + right) / 2.0) / max(1, width)
 
     eyes_closed = False
-    est_ear = 0.28
-    if not eye_cascade.empty():
-        upper_bottom = top + max(1, int((bottom - top) * 0.55))
-        gray_roi = cv2.cvtColor(frame[top:upper_bottom, left:right], cv2.COLOR_BGR2GRAY)
-        if gray_roi.size > 0:
-            eyes = eye_cascade.detectMultiScale(gray_roi, 1.1, 3, minSize=(15, 15))
-            if len(eyes) == 0:
-                eyes_closed = True
-                est_ear = 0.16
+    est_ear = 0.29
+    eye_y1 = top + int(face_h * 0.20)
+    eye_y2 = top + max(1, int(face_h * 0.50))
+    eye_x1 = left + int(face_w * 0.12)
+    eye_x2 = left + max(1, int(face_w * 0.88))
+
+    eye_roi_bgr = frame[eye_y1:eye_y2, eye_x1:eye_x2]
+    if eye_roi_bgr.size > 0:
+        gray_roi = cv2.cvtColor(eye_roi_bgr, cv2.COLOR_BGR2GRAY)
+        eq_roi = cv2.equalizeHist(gray_roi)
+
+        eyes = []
+        if not eye_cascade.empty():
+            min_eye = (max(8, face_w // 11), max(8, face_h // 14))
+            eyes = eye_cascade.detectMultiScale(eq_roi, 1.1, 3, minSize=min_eye)
+
+        # Measure vertical contrast (iris/eyelid edges drop noticeably when eyes close)
+        small_eye = cv2.resize(gray_roi, (96, 32), interpolation=cv2.INTER_AREA).astype(np.float32)
+        norm_eye = small_eye / (float(np.mean(small_eye)) + 1e-5)
+        sobel_y = float(np.mean(np.abs(cv2.Sobel(norm_eye, cv2.CV_32F, 0, 1))))
+
+        if len(eyes) >= 1:
+            est_ear = 0.28 + 0.02 * min(2, len(eyes))
+            eyes_closed = False
+        else:
+            est_ear = float(np.clip(0.13 + sobel_y * 0.42, 0.14, 0.24))
+            eyes_closed = est_ear < 0.22
 
     return {
         "face_detected": True,

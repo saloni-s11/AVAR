@@ -442,6 +442,15 @@ export default function Enroll() {
                     {isScanning && (
                       <div className="absolute inset-x-0 h-1.5 bg-green-500 shadow-[0_0_12px_#22c55e] scan-line z-20 pointer-events-none" />
                     )}
+                    <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
+                      <div className="relative h-[78%] w-[58%]">
+                        <span className="absolute left-0 top-0 h-4 w-4 rounded-tl-md border-l-2 border-t-2 border-emerald-400/90" />
+                        <span className="absolute right-0 top-0 h-4 w-4 rounded-tr-md border-r-2 border-t-2 border-emerald-400/90" />
+                        <span className="absolute bottom-0 left-0 h-4 w-4 rounded-bl-md border-b-2 border-l-2 border-emerald-400/90" />
+                        <span className="absolute bottom-0 right-0 h-4 w-4 rounded-br-md border-b-2 border-r-2 border-emerald-400/90" />
+                        <div className="absolute inset-x-[10%] inset-y-[6%] rounded-[9999px] border-2 border-dashed border-emerald-400/80 shadow-[0_0_16px_rgba(52,211,153,0.25)]" />
+                      </div>
+                    </div>
                   </>
                 ) : (
                   <div className="text-center z-10">
