@@ -69,6 +69,7 @@ const logSchema = new mongoose.Schema({
   reason:    { type: String, default: "" },
   device:    { type: String, default: "" },
   timestamp: { type: String, required: true },
+  latencyMs: { type: Number, default: 0 },
   voiceSpoofStatus: { type: String, default: "real_live_speaker" },
   spoofScore:       { type: Number, default: 0 },
 }, { timestamps: true });
@@ -370,24 +371,107 @@ app.get("/api/analytics", async (req, res) => {
       authTrend.push({ day: days[start.getDay()], granted, denied });
     }
 
-    // Modality split (placeholder — extend when modality field is added to logs)
-    const total       = await Log.countDocuments();
-    const grantedTotal= await Log.countDocuments({ result: "granted" });
-    const deniedTotal = total - grantedTotal;
+    const total        = await Log.countDocuments();
+    const grantedTotal = await Log.countDocuments({ result: "granted" });
+    const deniedTotal  = total - grantedTotal;
+
+    // Real modality distribution & average latency from Logs
+    const allLogs = await Log.find({}, { faceScore: 1, voiceScore: 1, latencyMs: 1, voiceSpoofStatus: 1 }).lean();
+    let bothCount = 0, faceOnlyCount = 0, voiceOnlyCount = 0, spoofOrOtherCount = 0;
+    let latencySum = 0, latencyCount = 0;
+
+    for (const l of allLogs) {
+      const hasF = (l.faceScore || 0) > 0;
+      const hasV = (l.voiceScore || 0) > 0;
+      if (hasF && hasV) bothCount++;
+      else if (hasF) faceOnlyCount++;
+      else if (hasV) voiceOnlyCount++;
+      else spoofOrOtherCount++;
+
+      if (l.latencyMs > 0) {
+        latencySum += l.latencyMs;
+        latencyCount++;
+      }
+    }
+
+    const avgLatencyStr = latencyCount > 0 ? `${Math.round(latencySum / latencyCount)} ms` : "—";
+
+    const modalitySplit = [
+      { name: "Face + Voice (fused)", value: bothCount },
+      { name: "Face only",            value: faceOnlyCount },
+      { name: "Voice only",           value: voiceOnlyCount },
+      { name: "Spoof / no match",     value: spoofOrOtherCount },
+    ].filter((m) => m.value > 0);
+
+    // Pairwise Genuine vs. Impostor evaluation from enrolled User embeddings
+    const THRESHOLD = 60;
+    const enrolledUsers = await User.find({}, { faceEmbeddings: 1, voiceEmbeddings: 1 }).lean();
+
+    const evaluateModality = (getEmbs) => {
+      const usersWithEmbs = enrolledUsers
+        .map((u) => getEmbs(u).filter((e) => Array.isArray(e) && e.length > 0))
+        .filter((embs) => embs.length > 0);
+
+      if (usersWithEmbs.length < 2) {
+        return {
+          precision: "—", recall: "—", f1: "—", far: "—", frr: "—",
+          avgLatency: avgLatencyStr, pairsEvaluated: 0,
+        };
+      }
+
+      let tp = 0, fp = 0, tn = 0, fn = 0;
+      for (let i = 0; i < usersWithEmbs.length; i++) {
+        const embsI = usersWithEmbs[i];
+        // Genuine pairs (same user)
+        for (let a = 0; a < embsI.length; a++) {
+          for (let b = a + 1; b < embsI.length; b++) {
+            const score = simToScore(cosineSim(embsI[a], embsI[b]));
+            if (score >= THRESHOLD) tp++;
+            else fn++;
+          }
+        }
+        // Impostor pairs (different users)
+        for (let j = i + 1; j < usersWithEmbs.length; j++) {
+          const embsJ = usersWithEmbs[j];
+          for (const eA of embsI) {
+            for (const eB of embsJ) {
+              const score = simToScore(cosineSim(eA, eB));
+              if (score >= THRESHOLD) fp++;
+              else tn++;
+            }
+          }
+        }
+      }
+
+      const precision = (tp + fp) > 0 ? (tp / (tp + fp)).toFixed(3) : "—";
+      const recall    = (tp + fn) > 0 ? (tp / (tp + fn)).toFixed(3) : "—";
+      const pNum = parseFloat(precision), rNum = parseFloat(recall);
+      const f1 = (!isNaN(pNum) && !isNaN(rNum) && (pNum + rNum) > 0)
+        ? ((2 * pNum * rNum) / (pNum + rNum)).toFixed(3)
+        : "—";
+      const far = (fp + tn) > 0 ? `${((fp / (fp + tn)) * 100).toFixed(2)}%` : "—";
+      const frr = (fn + tp) > 0 ? `${((fn / (fn + tp)) * 100).toFixed(2)}%` : "—";
+
+      return {
+        precision, recall, f1, far, frr,
+        avgLatency: avgLatencyStr,
+        pairsEvaluated: tp + fp + tn + fn,
+      };
+    };
+
+    const modelPerformance = {
+      face:  evaluateModality((u) => u.faceEmbeddings  || []),
+      voice: evaluateModality((u) => u.voiceEmbeddings || []),
+    };
 
     res.json({
       authTrend,
-      totalAuth:     total,
+      totalAuth: total,
       grantedTotal,
       deniedTotal,
-      // Static performance metrics until model evaluation pipeline is wired
       confidenceTrend: [],
-      modalitySplit: [
-        { name: "Face + Voice (fused)", value: 74 },
-        { name: "Face only",            value: 14 },
-        { name: "Voice only",           value: 8  },
-        { name: "Fallback / manual",    value: 4  },
-      ],
+      modalitySplit: modalitySplit.length > 0 ? modalitySplit : [{ name: "No sessions yet", value: 1 }],
+      modelPerformance,
     });
   } catch (err) {
     res.status(500).json({ message: "Error fetching analytics", error: err.message });
@@ -419,8 +503,9 @@ function simToScore(sim) {
 }
 
 app.post("/api/authenticate", async (req, res) => {
+  const reqStart = Date.now();
   try {
-    const { faceEmbedding, voiceEmbedding, robotId, faceFrame, voiceAntispoof } = req.body;
+    const { faceEmbedding, voiceEmbedding, robotId, faceFrame, faceFrames, voiceAntispoof } = req.body;
 
     // ── Voice Anti-Spoofing & Presentation Attack Detection ─────────────────
     if (voiceAntispoof && !voiceAntispoof.is_live) {
@@ -477,32 +562,39 @@ app.post("/api/authenticate", async (req, res) => {
     }
 
     // ======================================
-    // FACE ANTI-SPOOFING VERIFICATION
+    // FACE ANTI-SPOOFING + USER FETCH (PARALLEL)
     // ======================================
-    const hasFaceFrame = typeof faceFrame === "string" && faceFrame.trim() !== "";
+    const framesToCheck = Array.isArray(faceFrames) && faceFrames.length > 0
+      ? faceFrames.filter((f) => typeof f === "string" && f.trim() !== "").slice(0, 3)
+      : (typeof faceFrame === "string" && faceFrame.trim() !== "" ? [faceFrame] : []);
+
+    const hasFaceFrame = framesToCheck.length > 0;
     const faceAntiSpoofRequired = Boolean(faceEmbedding) || hasFaceFrame;
     let antiSpoofPassed = false;
     let antiSpoofLabel = "UNKNOWN";
     let antiSpoofReason = "No camera frame was provided.";
 
-    if (hasFaceFrame) {
+    const checkFaceAntiSpoof = async () => {
+      if (!hasFaceFrame) return;
       try {
-        const antiSpoofResponse = await fetch(
-          "http://127.0.0.1:5002/api/face-antispoof",
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ image: faceFrame }),
+        for (const frameImg of framesToCheck) {
+          const antiSpoofResponse = await fetch(
+            "http://127.0.0.1:5002/api/face-antispoof",
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ image: frameImg }),
+            }
+          );
+
+          const antiSpoofData = await antiSpoofResponse.json();
+          antiSpoofLabel = antiSpoofData.anti_spoof_label || "UNKNOWN";
+
+          if (antiSpoofResponse.ok && antiSpoofData.is_live === true) {
+            antiSpoofPassed = true;
+            antiSpoofReason = "";
+            return;
           }
-        );
-
-        const antiSpoofData = await antiSpoofResponse.json();
-        antiSpoofLabel = antiSpoofData.anti_spoof_label || "UNKNOWN";
-
-        if (antiSpoofResponse.ok && antiSpoofData.is_live === true) {
-          antiSpoofPassed = true;
-          antiSpoofReason = "";
-        } else {
           antiSpoofReason =
             antiSpoofData.message || "Face was not classified as LIVE.";
         }
@@ -510,19 +602,26 @@ app.post("/api/authenticate", async (req, res) => {
         console.error("Anti-spoofing API error:", error);
         antiSpoofReason = "Could not contact the Python anti-spoofing service.";
       }
-    }
+    };
 
     if (!faceEmbedding && !voiceEmbedding) {
       return res.status(400).json({ message: "At least one embedding required." });
     }
 
-    // Fetch all enrolled users with stored embeddings
-    const users = await User.find({
-      $or: [
-        { faceEmbeddings:  { $exists: true, $not: { $size: 0 } } },
-        { voiceEmbeddings: { $exists: true, $not: { $size: 0 } } },
-      ]
-    });
+    // Project only needed fields (skip heavy faceImages & voiceAudios base64 arrays)
+    // and run in parallel with face anti-spoofing to minimize latency.
+    const [, users] = await Promise.all([
+      checkFaceAntiSpoof(),
+      User.find(
+        {
+          $or: [
+            { faceEmbeddings:  { $exists: true, $not: { $size: 0 } } },
+            { voiceEmbeddings: { $exists: true, $not: { $size: 0 } } },
+          ],
+        },
+        { id: 1, name: 1, role: 1, department: 1, faceEmbeddings: 1, voiceEmbeddings: 1 }
+      ).lean(),
+    ]);
 
     if (users.length === 0) {
       return res.json({
@@ -606,7 +705,7 @@ app.post("/api/authenticate", async (req, res) => {
       });
     }
 
-    const latencyMs = Math.floor(Math.random() * 100 + 250);
+    const latencyMs = Date.now() - reqStart;
 
     // Log the authentication attempt
     const logCount = await Log.countDocuments();
@@ -628,6 +727,7 @@ app.post("/api/authenticate", async (req, res) => {
       reason:    authReason,
       device:    "Live session",
       timestamp,
+      latencyMs,
       voiceSpoofStatus: voiceAntispoof?.verdict || "real_live_speaker",
       spoofScore:       voiceAntispoof?.spoof_score || 0,
     });

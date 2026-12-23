@@ -19,7 +19,7 @@ insightface
 onnxruntime    #Runs ONNX-based face-recognition and anti-spoofing models on the CPU.
 
 # Image processing and face liveness detection
-opencv-python
+opencv-python<5
 numpy      #Represents images and facial embeddings as arrays and supports numerical calculations.
 mediapipe  #Supports facial landmark tracking for the liveness logic in liveness.py.
 

@@ -120,6 +120,7 @@ const livenessRunningRef = useRef(false);
   const faceEmbeddingRef = useRef(null);
   const voiceEmbeddingRef = useRef(null);
   const faceFrameRef = useRef(null);
+  const faceFramesRef = useRef([]);
   const voiceAntispoofRef = useRef(null);
 
   // Animated waveform ticker
@@ -282,6 +283,7 @@ const livenessRunningRef = useRef(false);
 
     faceEmbeddingRef.current = combinedEmbedding;
     faceFrameRef.current = representativeSample.frame;
+    faceFramesRef.current = validSamples.slice(0, 3).map((s) => s.frame);
 
     setLivenessMessage(
       `Collected ${validSamples.length} valid face samples. Running identity matching.`
@@ -300,9 +302,9 @@ const runLivenessCheck = async () => {
   // unreliable. Passive anti-spoofing is still required by the Node route.
   const firstTurn = Math.random() < 0.5 ? "left" : "right";
   const secondTurn = firstTurn === "left" ? "right" : "left";
-  const blinkStageTimeout = 7000;
-  const noFaceTimeout = 4000; // Switch to voice-only quickly if no face is presented
-  const headTurnAfterBlinkTimeout = 8000; // Allow blink-verified liveness if user cannot turn neck
+  const blinkStageTimeout = 3500;
+  const noFaceTimeout = 3000; // Switch to voice-only quickly if no face is presented
+  const headTurnAfterBlinkTimeout = 5000;
 
   setLivenessStep("blink");
   setLivenessMessage("Look at the camera to blink, or wait for voice-only mode.");
@@ -316,7 +318,7 @@ const runLivenessCheck = async () => {
   let blinkVerified = false;
 
   const startTime = Date.now();
-  const timeout = 30000; // Overall 30-second limit when a face is present.
+  const timeout = 12000; // 12-second overall liveness limit.
 
   while (
     Date.now() - startTime < timeout &&
@@ -413,7 +415,7 @@ const runLivenessCheck = async () => {
 
           // Adaptive threshold handles both MediaPipe EAR and OpenCV fallback:
           // detects an Open -> Closed (>= 1 frame) -> Open blink transition.
-          const closeCutoff = Math.max(0.22, openEarBaseline * 0.78);
+          const closeCutoff = Math.max(0.24, openEarBaseline * 0.82);
           let sawOpen = false;
           let sawClosed = false;
           let blinkDetected = false;
@@ -433,13 +435,11 @@ const runLivenessCheck = async () => {
 
           if (blinkDetected) {
             blinkVerified = true;
-            stage = firstTurn;
-            headStart = nosePosition;
-            stageStartedAt = Date.now();
-            setLivenessStep(firstTurn);
-            setLivenessMessage(
-              `Blink detected ✓ Now slowly turn your head ${firstTurn.toUpperCase()}.`
-            );
+            stage = "passed";
+            setLivenessStep("passed");
+            setLivenessMessage("Blink detected ✓ Liveness verification passed.");
+            livenessRunningRef.current = false;
+            return { passed: true, sawFace: true };
           }
         }
 
@@ -615,7 +615,7 @@ const runLivenessCheck = async () => {
       setTimeout(() => recorder.stop(), 5000);
     });
 
-  // ── Main session flow ─────────────────────────────────────────────────────
+  // ── Main session flow (Simultaneous Face + Voice with Early-Exit) ─────────
   const startSession = async () => {
     setPhase("capturing");
     setFaceScore(0);
@@ -625,43 +625,34 @@ const runLivenessCheck = async () => {
     faceEmbeddingRef.current = null;
     voiceEmbeddingRef.current = null;
     faceFrameRef.current = null;
+    faceFramesRef.current = [];
     voiceAntispoofRef.current = null;
     setLivenessDebug({ ear: 0, eyesClosed: false, nose: 0 });
 
-    // Ensure camera is active (best-effort; voice-only can still proceed without camera)
-    const camera = await startCamera();
+    // Start camera and microphone simultaneously
+    const [camera, activeMic] = await Promise.all([
+      startCamera(),
+      navigator.mediaDevices
+        .getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        })
+        .catch((e) => {
+          console.error("Mic error:", e);
+          return null;
+        }),
+    ]);
 
-    // ──────────────── FACE LIVENESS FIRST (IF CAMERA AVAILABLE) ──────────────
-    let liveness = { passed: false, sawFace: false };
-    if (camera) {
-      liveness = await runLivenessCheck();
-    } else {
-      setLivenessStep("skipped");
-      setLivenessMessage("Camera unavailable — proceeding with voice authentication.");
-    }
+    if (activeMic) setMicStream(activeMic);
 
-    // ──────────────── START VOICE CAPTURE ────────────────────────────────────
-    let activeMic = null;
-    try {
-      activeMic = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-      setMicStream(activeMic);
-    } catch (e) {
-      console.error("Mic error:", e);
-    }
-
-    if (!liveness.passed && !activeMic) {
+    if (!camera && !activeMic) {
       setPhase("result");
       setAuthResult({
         result: "denied",
-        reason: liveness.sawFace
-          ? "Face liveness verification failed and microphone is unavailable."
-          : "Neither face nor microphone input could be captured.",
+        reason: "Neither camera nor microphone could be started.",
         faceScore: 0,
         voiceScore: 0,
         fusedScore: 0,
@@ -669,68 +660,102 @@ const runLivenessCheck = async () => {
       return;
     }
 
-    // ──────────────── FACE (IF LIVENESS PASSED) + VOICE CAPTURE ──────────────
-    setIsRecordingVoice(Boolean(activeMic));
-    if (activeMic) {
-      setLivenessMessage(
-        liveness.passed
-          ? "Liveness passed ✓ Recording voice passphrase…"
-          : "Recording voice passphrase (voice-only mode)…"
+    if (activeMic) setIsRecordingVoice(true);
+
+    let settled = false;
+    let lastDeniedResult = null;
+
+    const finishSession = (result) => {
+      if (settled) return;
+      settled = true;
+      livenessRunningRef.current = false;
+      setIsRecordingVoice(false);
+      activeMic?.getTracks().forEach((t) => t.stop());
+      setMicStream(null);
+      setFaceScore(result.faceScore || 0);
+      setVoiceScore(result.voiceScore || 0);
+      setFusedScore(result.fusedScore || 0);
+      setAuthResult(result);
+      setPhase("result");
+    };
+
+    const faceBranch = async () => {
+      if (!camera) {
+        setLivenessStep("skipped");
+        setLivenessMessage("Camera unavailable — using voice authentication.");
+        return;
+      }
+
+      const liveness = await runLivenessCheck();
+      if (settled || !liveness.passed) return;
+
+      const faceCaptured = await captureFaceEmbedding();
+      if (settled || !faceCaptured) return;
+
+      try {
+        const res = await api.authenticate({
+          faceEmbedding: faceEmbeddingRef.current,
+          voiceEmbedding: null,
+          robotId: selectedRobot,
+          faceFrame: faceFrameRef.current,
+          faceFrames: faceFramesRef.current,
+          voiceAntispoof: null,
+        });
+        if (settled) return;
+        if (res.result === "granted" || res.antiSpoofLabel === "SPOOF") {
+          finishSession(res);
+        } else {
+          lastDeniedResult = res;
+        }
+      } catch (e) {
+        console.error("Face auth error:", e);
+      }
+    };
+
+    const voiceBranch = async () => {
+      if (!activeMic) return;
+      const voiceCaptured = await captureVoiceEmbedding(activeMic);
+      setIsRecordingVoice(false);
+      if (settled) return;
+
+      const hasVoiceSpoof =
+        voiceAntispoofRef.current && !voiceAntispoofRef.current.is_live;
+
+      if (!voiceCaptured && !hasVoiceSpoof) return;
+
+      try {
+        const res = await api.authenticate({
+          faceEmbedding: null,
+          voiceEmbedding: voiceEmbeddingRef.current,
+          robotId: selectedRobot,
+          faceFrame: null,
+          faceFrames: [],
+          voiceAntispoof: voiceAntispoofRef.current,
+        });
+        if (settled) return;
+        if (res.result === "granted" || hasVoiceSpoof) {
+          finishSession(res);
+        } else {
+          lastDeniedResult = res;
+        }
+      } catch (e) {
+        console.error("Voice auth error:", e);
+      }
+    };
+
+    await Promise.all([faceBranch(), voiceBranch()]);
+
+    if (!settled) {
+      finishSession(
+        lastDeniedResult || {
+          result: "denied",
+          reason: "Authentication failed. Neither face nor voice met the threshold.",
+          faceScore: 0,
+          voiceScore: 0,
+          fusedScore: 0,
+        }
       );
     }
-
-    const [faceCaptured, voiceCaptured] = await Promise.all([
-      liveness.passed ? captureFaceEmbedding() : Promise.resolve(false),
-      captureVoiceEmbedding(activeMic),
-    ]);
-    setIsRecordingVoice(false);
-
-    const hasVoiceAntispoofBlock =
-      voiceAntispoofRef.current && !voiceAntispoofRef.current.is_live;
-
-    if (!faceCaptured && !voiceCaptured && !hasVoiceAntispoofBlock) {
-      activeMic?.getTracks().forEach((track) => track.stop());
-      setMicStream(null);
-      setPhase("result");
-      setAuthResult({
-        result: "denied",
-        reason: liveness.sawFace && !liveness.passed
-          ? "Face liveness failed and voice could not be verified. Please speak clearly or retry."
-          : "Could not capture valid face frames or voice audio. Please try again.",
-        faceScore: 0,
-        voiceScore: 0,
-        fusedScore: 0,
-      });
-      return;
-    }
-
-setPhase("processing");
-
-    // Send embeddings to Node for matching
-    try {
-      // Capture a fresh frame for anti-spoofing verification
-const result = await api.authenticate({
-  faceEmbedding: faceEmbeddingRef.current,
-  voiceEmbedding: voiceEmbeddingRef.current,
-  robotId: selectedRobot,
-  faceFrame: faceFrameRef.current,
-  voiceAntispoof: voiceAntispoofRef.current,
-});
-
-      setFaceScore(result.faceScore);
-      setVoiceScore(result.voiceScore);
-      setFusedScore(result.fusedScore);
-      setAuthResult(result);
-    } catch (e) {
-      console.error("Auth error:", e);
-      setAuthResult({ result: "denied", reason: "Server error during matching.", faceScore: 0, voiceScore: 0, fusedScore: 0 });
-    }
-
-    // Clean up mic
-    activeMic?.getTracks().forEach((t) => t.stop());
-    setMicStream(null);
-    setPhase("result");
-    // Keep camera running so live feed remains active
   };
 
   const reset = () => {

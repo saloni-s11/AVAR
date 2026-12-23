@@ -130,7 +130,9 @@ export default function Analytics() {
         <Card className="border-border shadow-none lg:col-span-2">
           <CardHeader>
             <CardTitle className="text-base font-semibold">Model performance</CardTitle>
-            <p className="text-xs text-muted-foreground">Latest evaluation of face and voice models.</p>
+            <p className="text-xs text-muted-foreground">
+              Calculated from pairwise genuine/impostor embeddings across enrolled users (threshold 60%) and live session latency.
+            </p>
           </CardHeader>
           <CardContent>
             <table className="w-full text-sm">
@@ -138,17 +140,17 @@ export default function Analytics() {
                 <tr className="border-b border-border text-left text-xs font-medium uppercase tracking-wider text-muted-foreground">
                   <th className="pb-2">Metric</th>
                   <th className="pb-2">Face (YOLO + InsightFace)</th>
-                  <th className="pb-2">Voice (MFCC + SV)</th>
+                  <th className="pb-2">Voice (ECAPA-TDNN)</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
                 {[
-                  ["Precision",    "0.982", "0.964"],
-                  ["Recall",       "0.977", "0.951"],
-                  ["F1 score",     "0.979", "0.957"],
-                  ["FAR",          "0.09%", "0.14%"],
-                  ["FRR",          "0.98%", "1.62%"],
-                  ["Avg. latency", "148 ms","164 ms"],
+                  ["Precision",    data?.modelPerformance?.face?.precision  ?? "—", data?.modelPerformance?.voice?.precision  ?? "—"],
+                  ["Recall",       data?.modelPerformance?.face?.recall     ?? "—", data?.modelPerformance?.voice?.recall     ?? "—"],
+                  ["F1 score",     data?.modelPerformance?.face?.f1         ?? "—", data?.modelPerformance?.voice?.f1         ?? "—"],
+                  ["FAR",          data?.modelPerformance?.face?.far        ?? "—", data?.modelPerformance?.voice?.far        ?? "—"],
+                  ["FRR",          data?.modelPerformance?.face?.frr        ?? "—", data?.modelPerformance?.voice?.frr        ?? "—"],
+                  ["Avg. latency", data?.modelPerformance?.face?.avgLatency ?? "—", data?.modelPerformance?.voice?.avgLatency ?? "—"],
                 ].map(([k, a, b]) => (
                   <tr key={k}>
                     <td className="py-2.5 text-muted-foreground">{k}</td>

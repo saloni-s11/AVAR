@@ -259,12 +259,10 @@ def process_liveness_frame(frame):
         norm_eye = small_eye / (float(np.mean(small_eye)) + 1e-5)
         sobel_y = float(np.mean(np.abs(cv2.Sobel(norm_eye, cv2.CV_32F, 0, 1))))
 
-        if len(eyes) >= 1:
-            est_ear = 0.28 + 0.02 * min(2, len(eyes))
-            eyes_closed = False
-        else:
-            est_ear = float(np.clip(0.13 + sobel_y * 0.42, 0.14, 0.24))
-            eyes_closed = est_ear < 0.22
+        # Drive est_ear continuously from vertical eye contrast so closing eyes
+        # reliably drops EAR even if Haar cascade still matches eyebrow/socket.
+        est_ear = float(np.clip(0.14 + sobel_y * 0.50 + (0.02 if len(eyes) >= 2 else 0.0), 0.14, 0.34))
+        eyes_closed = est_ear < 0.24
 
     return {
         "face_detected": True,
